@@ -96,3 +96,33 @@ def cci_armed_allows_direction(direction: int, buy_armed: bool, sell_armed: bool
     if direction == -1:
         return bool(sell_armed)
     return False
+
+
+def compute_cci_cross_events(df: pd.DataFrame) -> pd.DataFrame:
+    """Raw zero-crossing EVENTS (not a persistent state) -- cci_buy_cross is
+    True on the single bar where CCI crosses from >=0 to <0; cci_sell_cross
+    is the mirror. A one-shot "arming trigger": the caller (backtest loop)
+    is responsible for latching this into a pending-armed flag that
+    persists until consumed by an actual entry, then requires a fresh
+    cross event to re-arm -- that lifecycle depends on when entries fire,
+    which only the backtest loop knows, so it isn't computed here."""
+    cci = df["cci_value"].to_numpy(dtype=float)
+    n = len(cci)
+    buy_cross = np.zeros(n, dtype=bool)
+    sell_cross = np.zeros(n, dtype=bool)
+
+    prev = np.nan
+    for i in range(n):
+        c = cci[i]
+        if not np.isnan(c) and not np.isnan(prev):
+            if prev >= 0 and c < 0:
+                buy_cross[i] = True
+            elif prev <= 0 and c > 0:
+                sell_cross[i] = True
+        if not np.isnan(c):
+            prev = c
+
+    out = df.copy()
+    out["cci_buy_cross"] = buy_cross
+    out["cci_sell_cross"] = sell_cross
+    return out
