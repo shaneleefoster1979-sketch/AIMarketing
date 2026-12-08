@@ -3,16 +3,16 @@
 rc96_brick_cci_cross_exit_test.py
 
 RC(96) + brick-direction entry (unchanged -- RC(96) sets direction,
-brick confirms, no CCI gate on entry this time). The EXIT rule changes
-completely, per request: no TP at all -- a position closes ONLY when
-CCI crosses against it (a long closes the bar CCI crosses from >=0 to
-<0; a short closes the bar CCI crosses from <=0 to >0), or else it
-just rides until SL is hit. No Jerk, no RC(8), no CCI gate on entry --
-CCI is purely an exit trigger here.
+brick confirms, no CCI gate on entry). TPs are NOT removed, per
+correction: T1/T2/T3 keep their normal fixed TPs (60/120/180 pips) and
+the normal RC(96)-flip discretionary exit, exactly as in the plain
+RC(96)+brick-direction baseline. Only T4 -- the runner, which never had
+a TP target -- switches its discretionary exit from RC(96)-flip to the
+CCI-crossover-zero exit: a long T4 closes the bar CCI crosses from >=0
+to <0, a short T4 closes on the mirror cross over 0. SL (60 pips, flat
+price-based) applies to every leg as always.
 
-Standard ~3.2-year dataset. Same 4-leg weight split and SL distance as
-every other RC(96) test (60 pips, flat price-based), but TP targets
-are removed entirely (set to None) since there's no TP in this design.
+Standard ~3.2-year dataset.
 """
 import sys
 from pathlib import Path
@@ -58,7 +58,7 @@ def run_rc96_cci_cross_exit_backtest(df: pd.DataFrame, starting_balance: float, 
         if not pd.isna(cci):
             prev_cci = cci
 
-        # 1. Virtual SL -- the only "automatic" close besides the CCI-cross exit
+        # 1. Virtual SL -- applies to every leg, as always
         for idx, leg in enumerate(slots):
             if leg is None:
                 continue
@@ -80,12 +80,37 @@ def run_rc96_cci_cross_exit_backtest(df: pd.DataFrame, starting_balance: float, 
                 breakeven_triggered = True
                 t1_was_open = False
 
-        # 3. No Virtual TP step -- targets are always None in this design.
+        # 3. Virtual TP -- T1/T2/T3 only; T4's target is always None (the runner)
+        for idx, leg in enumerate(slots):
+            if leg is None or leg["target"] is None:
+                continue
+            hit = (leg["direction"] == 1 and close >= leg["target"]) or (leg["direction"] == -1 and close <= leg["target"])
+            if hit:
+                pnl, record = zb._close_leg(leg, close, ts, "target", spread_pips)
+                equity += pnl
+                trade_log.append(record)
+                equity_curve.append((ts, equity))
+                slots[idx] = None
 
-        # 4. Exit -- CCI crosses against the position's direction.
+        # 4a. Discretionary exit for T1/T2/T3 -- unchanged RC(96)-flip + brick, same as the baseline.
         if any(leg is not None for leg in slots):
             for idx, leg in enumerate(slots):
-                if leg is None:
+                if leg is None or leg["label"] == "T4":
+                    continue
+                rev_dir = -leg["direction"]
+                if rc96 != rev_dir or brick_dir != rev_dir:
+                    continue
+                pnl, record = zb._close_leg(leg, close, ts, "rc96_brick_exit", spread_pips)
+                equity += pnl
+                trade_log.append(record)
+                equity_curve.append((ts, equity))
+                slots[idx] = None
+
+        # 4b. Discretionary exit for T4 ONLY -- CCI crosses against its direction,
+        # replacing the RC(96)-flip exit for this one leg.
+        if any(leg is not None for leg in slots):
+            for idx, leg in enumerate(slots):
+                if leg is None or leg["label"] != "T4":
                     continue
                 if leg["direction"] == 1 and not cross_under_zero:
                     continue
@@ -102,14 +127,16 @@ def run_rc96_cci_cross_exit_backtest(df: pd.DataFrame, starting_balance: float, 
             t1_was_open = False
 
         # 5. Entry -- RC(96) sets direction, brick confirms. No CCI gate on entry.
+        # T1/T2/T3 keep their normal fixed TPs; T4 keeps its normal "no TP" runner setup.
         if all(leg is None for leg in slots) and rc96 != 0 and brick_dir == rc96:
             entry_dir = rc96
-            for idx, weight in enumerate(zb.ZEUS_WEIGHTS):
+            for idx, (weight, tp_pips) in enumerate(zip(zb.ZEUS_WEIGHTS, zb.ZEUS_TP_PIPS)):
                 lots = zb.get_lot_size(equity, weight, close)
                 stop = close - entry_dir * zb.ZEUS_STOP_LOSS_PIPS * zb.PIP_SIZE_USDJPY
+                target = (close + entry_dir * tp_pips * zb.PIP_SIZE_USDJPY) if tp_pips is not None else None
                 slots[idx] = {
                     "label": f"T{idx + 1}", "direction": entry_dir, "entry_price": close,
-                    "entry_timestamp": ts, "lots": lots, "stop": stop, "target": None,
+                    "entry_timestamp": ts, "lots": lots, "stop": stop, "target": target,
                 }
             t1_was_open = True
             breakeven_triggered = False
@@ -142,7 +169,7 @@ dev = usable.iloc[:split].reset_index(drop=True)
 lockbox = usable.iloc[split:].reset_index(drop=True)
 print(f"dev: {len(dev)} | lockbox: {len(lockbox)}\n")
 
-print(f"=== RC({RC_PERIOD}) + brick direction entry, CCI-cross-zero exit (no TP, SL otherwise) ===")
+print(f"=== RC({RC_PERIOD}) + brick direction: T1-T3 normal TP/RC96-exit, T4 switches to CCI-cross-zero exit ===")
 dev_result = run_rc96_cci_cross_exit_backtest(dev, 1000.0)
 lb_result = run_rc96_cci_cross_exit_backtest(lockbox, 1000.0)
 dev_t, dev_wr, dev_e = summarize(dev_result)
