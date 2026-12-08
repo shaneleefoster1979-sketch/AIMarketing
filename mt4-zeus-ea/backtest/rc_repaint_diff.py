@@ -31,8 +31,11 @@ RAW_DIR = Path(__file__).parent / "data" / "raw"
 
 # Add each new snapshot file here, OLDEST FIRST, as you take them.
 SNAPSHOT_FILES: list[str] = [
-    # "rc_repaint_snapshot_2026.11.27_120000.csv",
-    # "rc_repaint_snapshot_2026.11.28_083000.csv",
+    "rc_repaint_snapshot_20261127_235959.csv",
+    "rc_repaint_snapshot_20261130_052506.csv",
+    "rc_repaint_snapshot_20261202_043745.csv",
+    "rc_repaint_snapshot_20261203_061754.csv",
+    "rc_repaint_snapshot_20261207_213602.csv",
 ]
 
 RC_EMPTY_SENTINEL = 2147483647.0
