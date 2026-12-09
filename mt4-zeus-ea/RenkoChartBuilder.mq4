@@ -63,6 +63,7 @@ input int    BrickSizePoints     = 200;   // 20 pips on a 3-digit USDJPY broker 
 input string TargetSymbolName    = "";    // blank = reuse THIS chart's own symbol (e.g. USDJPY) -- see note below on why
 input int    TargetPeriodMinutes = 200;   // the offline chart's "period" tag -- MUST be a non-standard value (not 1,2,3,4,5,6,10,12,15,20,30,60,120,180,240,360,480,720,1440,10080,43200) or it will collide with and overwrite a REAL timeframe's history for this symbol
 input int    MaxM1HistoryBars    = 0;     // 0 = use every M1 bar this chart has loaded
+input int    LiveRefreshSeconds  = 1;     // how often the still-forming brick's live price is pushed to the chart
 input bool   VerboseLog          = true;
 
 // MT4's "File > Open Offline" dialog only lists symbols it already knows
@@ -98,6 +99,7 @@ int      g_emittedThisBar    = 0;   // bricks already stamped for the M1 bar cur
 datetime g_lastProcessedTime = 0;   // open time of the newest M1 bar already folded into the bricks
 string   g_targetSymbol      = "";
 string   g_histFileName      = "";
+double   g_livePrice         = 0;   // latest tick price, updated every tick -- drives the still-forming brick shown live
 
 int OnInit()
 {
@@ -129,7 +131,10 @@ int OnInit()
          " M1 history (", Bars, " bars loaded) into ", g_histFileName);
 
    RebuildFromScratch();
+   g_livePrice = g_lastClose;
    WriteHistoryFile();
+
+   EventSetTimer(MathMax(LiveRefreshSeconds, 1));
 
    Comment("RenkoChartBuilder running.\n",
            "Source: ", Symbol(), " M1\n",
@@ -142,7 +147,19 @@ int OnInit()
 
 void OnDeinit(const int reason)
 {
+   EventKillTimer();
    Comment("");
+}
+
+// Pushes the currently-forming brick's live price to the chart every
+// LiveRefreshSeconds -- see the note on WriteHistoryFile()/RefreshOfflineChart()
+// for why this is needed instead of only writing on confirmed bricks.
+void OnTimer()
+{
+   if(!g_haveBaseline)
+      return;
+   g_livePrice = Bid;
+   WriteHistoryFile();
 }
 
 int OnCalculate(const int rates_total, const int prev_calculated, const datetime &time[],
@@ -150,6 +167,8 @@ int OnCalculate(const int rates_total, const int prev_calculated, const datetime
                 const double &close[], const long &tick_volume[], const long &volume[],
                 const int &spread[])
 {
+   g_livePrice = Bid;
+
    // Deliberately ignore the OnCalculate() array parameters and use the
    // classic MQL4 series arrays instead (Time[]/Open[]/.../Close[]), same
    // convention ZeusAI.mq4 already uses -- shift 1 is the last FULLY
@@ -362,6 +381,30 @@ void WriteHistoryFile()
       FileWriteDouble(h, BrickHigh[i]);
       FileWriteDouble(h, BrickClose[i]);
       FileWriteDouble(h, 0.0);                         // volume
+   }
+
+   // Trailing LIVE bar for the still-forming brick -- without this, the
+   // chart would only ever change once a brick fully confirms (which, per
+   // this strategy's own 20-pip bricks, can be hours apart), sitting
+   // visibly frozen the rest of the time even though nothing is wrong.
+   // Same role as the always-updating last bar on any normal MT4 chart.
+   // Its timestamp is pinned one second after the last confirmed brick
+   // (or after the last processed M1 bar if none have confirmed yet) and
+   // stays THERE while only its O/H/L/C keep changing call to call --
+   // exactly how a forming bar's own time behaves on a normal chart too.
+   if(g_haveBaseline)
+   {
+      datetime liveStamp = (n > 0 ? BrickTime[n - 1] : g_lastProcessedTime) + 1;
+      double livePrice = (g_livePrice != 0) ? g_livePrice : g_lastClose;
+      double liveHigh = MathMax(g_runHigh, MathMax(livePrice, g_lastClose));
+      double liveLow  = MathMin(g_runLow,  MathMin(livePrice, g_lastClose));
+
+      FileWriteInteger(h, (int)liveStamp, 4);
+      FileWriteDouble(h, g_lastClose);
+      FileWriteDouble(h, liveLow);
+      FileWriteDouble(h, liveHigh);
+      FileWriteDouble(h, livePrice);
+      FileWriteDouble(h, 0.0);
    }
 
    FileClose(h);
