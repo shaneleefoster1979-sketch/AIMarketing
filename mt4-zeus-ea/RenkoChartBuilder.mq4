@@ -71,6 +71,12 @@ input int    MaxM1HistoryBars    = 0;     // 0 = use every M1 bar this chart has
 input int    LiveRefreshSeconds  = 1;     // how often the still-forming brick's live price is pushed to the chart
 input bool   VerboseLog          = true;
 
+// Bump this string whenever the brick-construction logic changes, and
+// check it in the chart comment/Experts log after any update -- replacing
+// the .mq4 source does NOT recompile the running .ex4; this is the only
+// sure way to confirm MT4 is actually running the version you think it is.
+#define BUILD_TAG "v3-2xreversal"
+
 // MT4's "File > Open Offline" dialog only lists symbols it already knows
 // about from its own symbol database -- a brand-new, made-up symbol name
 // (e.g. "USDJPYRK") has no such entry, so even a perfectly-formed .hst file
@@ -132,9 +138,9 @@ int OnInit()
    g_targetSymbol  = (TargetSymbolName == "") ? Symbol() : TargetSymbolName;
    g_histFileName  = g_targetSymbol + IntegerToString(TargetPeriodMinutes) + ".hst";
 
-   Print("RenkoChartBuilder: building ", g_targetSymbol, " (brick=", BrickSizePoints,
-         " pts / ", DoubleToStr(g_brickSize, Digits), ") from ", Symbol(),
-         " M1 history (", Bars, " bars loaded) into ", g_histFileName);
+   Print("RenkoChartBuilder [", BUILD_TAG, "]: building ", g_targetSymbol, " (brick=", BrickSizePoints,
+         " pts / ", DoubleToStr(g_brickSize, Digits), ", reverses at ", 2 * BrickSizePoints,
+         " pts) from ", Symbol(), " M1 history (", Bars, " bars loaded) into ", g_histFileName);
 
    RebuildFromScratch();
    g_livePrice = g_lastClose;
@@ -142,9 +148,10 @@ int OnInit()
 
    EventSetTimer(MathMax(LiveRefreshSeconds, 1));
 
-   Comment("RenkoChartBuilder running.\n",
+   Comment("RenkoChartBuilder [", BUILD_TAG, "] running.\n",
            "Source: ", Symbol(), " M1\n",
            "Target offline symbol: ", g_targetSymbol, "\n",
+           "Brick=", BrickSizePoints, " pts, reverses at ", 2 * BrickSizePoints, " pts\n",
            "Bricks built: ", ArraySize(BrickClose), "\n",
            "Open it via File > Open Offline > ", g_targetSymbol, ", ", TargetPeriodMinutes, " min.");
 
