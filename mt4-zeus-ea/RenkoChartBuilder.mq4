@@ -36,6 +36,14 @@
 //| out naturally: reversing after a run always requires crossing    |
 //| back through whatever extra distance price had travelled before. |
 //|                                                                  |
+//| LIVE REFRESH                                                      |
+//| File > Open Offline loads a static snapshot of the history file   |
+//| at open time -- MT4 does not watch it for changes afterward. So   |
+//| every time a new brick is written, this also force-reloads any    |
+//| already-open chart window on the target symbol/period (via        |
+//| ChartSetSymbolPeriod), so the Renko chart stays live without any  |
+//| manual "Renko Reset"-style refresh step.                          |
+//|                                                                  |
 //| IMPORTANT -- TEST BEFORE POINTING AT THE LIVE SETUP               |
 //| The binary .hst file format and FileOpenHistory()'s target       |
 //| folder are standard, documented MT4 mechanics, but this has not  |
@@ -357,5 +365,29 @@ void WriteHistoryFile()
    }
 
    FileClose(h);
+
+   RefreshOfflineChart();
+}
+
+//+------------------------------------------------------------------+
+//| File > Open Offline loads a STATIC SNAPSHOT of the history file   |
+//| at the moment it's opened -- MT4 does not watch that file for     |
+//| changes afterward, so without this, the offline Renko chart would |
+//| sit frozen even while this indicator keeps rewriting it correctly |
+//| in the background (exactly why the old setup needed a manual      |
+//| "Renko Reset" step). This forces any already-open chart window on |
+//| our target symbol/period to reload from the file we just wrote,   |
+//| so the Renko chart -- and ZeusAI running on it -- stays live       |
+//| without any manual refresh.                                       |
+//+------------------------------------------------------------------+
+void RefreshOfflineChart()
+{
+   long cid = ChartFirst();
+   while(cid >= 0)
+   {
+      if(ChartSymbol(cid) == g_targetSymbol && ChartPeriod(cid) == TargetPeriodMinutes)
+         ChartSetSymbolPeriod(cid, g_targetSymbol, TargetPeriodMinutes);
+      cid = ChartNext(cid);
+   }
 }
 //+------------------------------------------------------------------+
