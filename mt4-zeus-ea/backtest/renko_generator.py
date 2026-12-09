@@ -3,11 +3,21 @@
 renko_generator.py
 
 Builds 20-pip Renko bricks from a clean M1 `timestamp, close` series using
-the sequential close-price method: whenever the latest close has moved at
-least one brick_size away from the last brick's close, emit that many new,
-uniformly-sized bricks (a bar that jumps more than one brick_size emits
-multiple bricks, all stamped with that bar's timestamp). Every brick is
-wickless by construction: high = max(open, close), low = min(open, close).
+the sequential close-price method. Continuing the current direction needs
+the latest close to have moved 1x brick_size past the last brick's close;
+REVERSING direction needs 2x brick_size (the classic Renko "reversal
+brick" rule -- confirmed against the real live chart's actual behavior,
+which only flips direction after a 400-point move on 200-point bricks).
+The brick body itself is always exactly 1x brick_size, so a genuine
+reversal emits two bricks back to back (the reversal brick, then an
+immediate continuation brick in the new direction) -- a bar that jumps
+far enough emits as many bricks as the move covers, all stamped with that
+bar's timestamp. Every brick is wickless by construction: high = max(open,
+close), low = min(open, close) -- this generator still only sees each M1
+bar's CLOSE, not its own High/Low, so (unlike the real offline chart) it
+cannot reconstruct genuine reversal wicks; it only fixes the 1x-vs-2x
+reversal THRESHOLD, which is what was actually making the synthetic
+dataset's bricks reverse far more easily than the real chart's ever do.
 
 USDJPY pip = 0.01 (2nd decimal). 20 pips = 0.20 price units.
 """
@@ -29,18 +39,25 @@ def generate_renko_bricks(df: pd.DataFrame, brick_size: float, decimals: int = D
 
     bricks = []
     last_close = round(float(df.iloc[0]["close"]), decimals)
+    direction = 0  # 0 = none yet, 1 = last brick was up, -1 = last brick was down
 
     for row in df.itertuples(index=False):
         price = float(row.close)
-        diff = price - last_close
-        num_bricks = int(abs(diff) // brick_size)
-        if num_bricks == 0:
-            continue
 
-        direction = 1 if diff > 0 else -1
-        for _ in range(num_bricks):
+        while True:
+            diff = price - last_close
+            up_required = brick_size * (2.0 if direction == -1 else 1.0)
+            down_required = brick_size * (2.0 if direction == 1 else 1.0)
+
+            if diff >= up_required:
+                new_direction = 1
+            elif -diff >= down_required:
+                new_direction = -1
+            else:
+                break
+
             brick_open = last_close
-            brick_close = round(last_close + direction * brick_size, decimals)
+            brick_close = round(last_close + new_direction * brick_size, decimals)
             bricks.append({
                 "timestamp": row.timestamp,
                 "open": brick_open,
@@ -49,5 +66,6 @@ def generate_renko_bricks(df: pd.DataFrame, brick_size: float, decimals: int = D
                 "close": brick_close,
             })
             last_close = brick_close
+            direction = new_direction
 
     return pd.DataFrame(bricks, columns=RENKO_COLUMNS)
