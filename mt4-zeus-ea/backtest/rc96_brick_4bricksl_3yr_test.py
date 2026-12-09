@@ -124,34 +124,35 @@ def summarize(result: dict) -> tuple[int, float, float]:
     return len(tl), wr, result["ending_equity"]
 
 
-print("Building dataset (standard ~3.2-year USDJPY_M1.csv, synthetic Renko)...")
-raw = load_time_series(RAW_DIR / "USDJPY_M1.csv")
-brick_size = BRICK_SIZE_PIPS * PIP_SIZE_USDJPY
-renko = generate_renko_bricks(raw, brick_size, decimals=DECIMALS)
+if __name__ == "__main__":
+    print("Building dataset (standard ~3.2-year USDJPY_M1.csv, synthetic Renko)...")
+    raw = load_time_series(RAW_DIR / "USDJPY_M1.csv")
+    brick_size = BRICK_SIZE_PIPS * PIP_SIZE_USDJPY
+    renko = generate_renko_bricks(raw, brick_size, decimals=DECIMALS)
 
-dump = load_multiperiod_dump(MULTI_PERIOD_FILE)
-renko = align_rc_period(renko, dump, RC_PERIOD)
+    dump = load_multiperiod_dump(MULTI_PERIOD_FILE)
+    renko = align_rc_period(renko, dump, RC_PERIOD)
 
-usable = renko.dropna(subset=["rc_value"]).sort_values("timestamp", kind="stable").reset_index(drop=True)
-print(f"usable: {len(usable)} bricks  (SL={SL_BRICKS} bricks/{SL_PIPS:.0f} pips, "
-      f"TP bricks={TP_BRICKS}, TP pips={TP_PIPS})\n")
+    usable = renko.dropna(subset=["rc_value"]).sort_values("timestamp", kind="stable").reset_index(drop=True)
+    print(f"usable: {len(usable)} bricks  (SL={SL_BRICKS} bricks/{SL_PIPS:.0f} pips, "
+          f"TP bricks={TP_BRICKS}, TP pips={TP_PIPS})\n")
 
-n = len(usable)
-split = int(n * 0.85)
-dev = usable.iloc[:split].reset_index(drop=True)
-lockbox = usable.iloc[split:].reset_index(drop=True)
-print(f"dev: {len(dev)} | lockbox: {len(lockbox)}\n")
+    n = len(usable)
+    split = int(n * 0.85)
+    dev = usable.iloc[:split].reset_index(drop=True)
+    lockbox = usable.iloc[split:].reset_index(drop=True)
+    print(f"dev: {len(dev)} | lockbox: {len(lockbox)}\n")
 
-print(f"=== RC({RC_PERIOD}) + brick direction, SL/TP widened to 4-brick base (no Jerk/CCI/RC8) ===")
-dev_result = run_rc96_brick_4bricksl_backtest(dev, 1000.0)
-lb_result = run_rc96_brick_4bricksl_backtest(lockbox, 1000.0)
-dev_t, dev_wr, dev_e = summarize(dev_result)
-lb_t, lb_wr, lb_e = summarize(lb_result)
-print(f"  dev    : trades={dev_t} wr={dev_wr:.1f}% ending=${dev_e:,.2f}")
-print(f"  lockbox: trades={lb_t} wr={lb_wr:.1f}% ending=${lb_e:,.2f}")
+    print(f"=== RC({RC_PERIOD}) + brick direction, SL/TP widened to 4-brick base (no Jerk/CCI/RC8) ===")
+    dev_result = run_rc96_brick_4bricksl_backtest(dev, 1000.0)
+    lb_result = run_rc96_brick_4bricksl_backtest(lockbox, 1000.0)
+    dev_t, dev_wr, dev_e = summarize(dev_result)
+    lb_t, lb_wr, lb_e = summarize(lb_result)
+    print(f"  dev    : trades={dev_t} wr={dev_wr:.1f}% ending=${dev_e:,.2f}")
+    print(f"  lockbox: trades={lb_t} wr={lb_wr:.1f}% ending=${lb_e:,.2f}")
 
-dev_dd_pct, dev_dd_dollars, dev_peak_ts, dev_trough_ts = max_drawdown(dev_result["equity_curve"])
-lb_dd_pct, lb_dd_dollars, lb_peak_ts, lb_trough_ts = max_drawdown(lb_result["equity_curve"])
-print(f"\nLargest drawdown (peak-to-trough decline in running equity):")
-print(f"  dev    : -{dev_dd_pct:.1f}% (-${dev_dd_dollars:,.2f}), peak at {dev_peak_ts}, trough at {dev_trough_ts}")
-print(f"  lockbox: -{lb_dd_pct:.1f}% (-${lb_dd_dollars:,.2f}), peak at {lb_peak_ts}, trough at {lb_trough_ts}")
+    dev_dd_pct, dev_dd_dollars, dev_peak_ts, dev_trough_ts = max_drawdown(dev_result["equity_curve"])
+    lb_dd_pct, lb_dd_dollars, lb_peak_ts, lb_trough_ts = max_drawdown(lb_result["equity_curve"])
+    print(f"\nLargest drawdown (peak-to-trough decline in running equity):")
+    print(f"  dev    : -{dev_dd_pct:.1f}% (-${dev_dd_dollars:,.2f}), peak at {dev_peak_ts}, trough at {dev_trough_ts}")
+    print(f"  lockbox: -{lb_dd_pct:.1f}% (-${lb_dd_dollars:,.2f}), peak at {lb_peak_ts}, trough at {lb_trough_ts}")
