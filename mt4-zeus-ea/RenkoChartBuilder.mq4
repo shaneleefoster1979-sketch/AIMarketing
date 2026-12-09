@@ -32,9 +32,14 @@
 //| bullish or bearish) -- this is exactly what produces a genuine   |
 //| reversal wick below/above the previous opposite-direction        |
 //| brick's close, the same pattern RenkoWickReversal.mq4 detects.   |
-//| No special "2x reversal" rule is coded separately -- it falls    |
-//| out naturally: reversing after a run always requires crossing    |
-//| back through whatever extra distance price had travelled before. |
+//| Continuing the current direction needs price to move 1x          |
+//| BrickSizePoints past the last close; REVERSING direction needs   |
+//| 2x (the classic Renko "reversal brick" rule, confirmed against   |
+//| the real live chart) -- the brick body itself is still only 1x   |
+//| in size either way, so a reversal naturally prints TWO bricks    |
+//| back to back (the reversal brick, then an immediate continuation |
+//| brick in the new direction), matching how real Renko reversals   |
+//| look.                                                             |
 //|                                                                  |
 //| LIVE REFRESH                                                      |
 //| File > Open Offline loads a static snapshot of the history file   |
@@ -93,6 +98,7 @@ double   g_brickSize        = 0;
 double   g_lastClose        = 0;
 double   g_runHigh          = 0;
 double   g_runLow           = 0;
+int      g_direction         = 0;   // direction of the last CONFIRMED brick: 0=none yet, +1=up, -1=down -- continuing that direction needs 1x brick size, reversing needs 2x
 bool     g_haveBaseline      = false;
 int      g_emittedThisBar    = 0;   // bricks already stamped for the M1 bar currently being processed
 
@@ -238,6 +244,7 @@ void RebuildFromScratch()
    ArrayResize(BrickLow, 0);
    ArrayResize(BrickClose, 0);
    g_haveBaseline = false;
+   g_direction = 0;
 
    int startShift = Bars - 1;
    if(MaxM1HistoryBars > 0 && MaxM1HistoryBars < startShift)
@@ -287,24 +294,32 @@ void ProcessM1Bar(datetime barTime, double o, double h, double l, double c)
       {
          double diff = price - g_lastClose;
 
-         if(diff >= g_brickSize)
+         // Continuing the current direction needs 1x brick size; reversing
+         // it needs 2x (the classic Renko "reversal brick" rule) -- with
+         // no confirmed brick yet, either direction just needs 1x.
+         double upRequired   = (g_direction == -1) ? 2.0 * g_brickSize : g_brickSize;
+         double downRequired = (g_direction == 1)  ? 2.0 * g_brickSize : g_brickSize;
+
+         if(diff >= upRequired)
          {
             double newClose  = g_lastClose + g_brickSize;
             double brickHigh = firstEmission ? MathMax(g_runHigh, newClose)   : newClose;
             double brickLow  = firstEmission ? MathMin(g_runLow,  g_lastClose) : g_lastClose;
             AppendBrick(barTime, g_lastClose, brickHigh, brickLow, newClose);
             g_lastClose = newClose;
+            g_direction = 1;
             g_runHigh   = newClose;
             g_runLow    = newClose;
             firstEmission = false;
          }
-         else if(-diff >= g_brickSize)
+         else if(-diff >= downRequired)
          {
             double newClose  = g_lastClose - g_brickSize;
             double brickHigh = firstEmission ? MathMax(g_runHigh, g_lastClose) : g_lastClose;
             double brickLow  = firstEmission ? MathMin(g_runLow,  newClose)    : newClose;
             AppendBrick(barTime, g_lastClose, brickHigh, brickLow, newClose);
             g_lastClose = newClose;
+            g_direction = -1;
             g_runHigh   = newClose;
             g_runLow    = newClose;
             firstEmission = false;
