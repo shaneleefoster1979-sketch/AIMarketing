@@ -1,0 +1,340 @@
+//+------------------------------------------------------------------+
+//| RenkoChartBuilder.mq4                                            |
+//|                                                                  |
+//| Builds a REAL offline Renko chart (a genuine MT4 symbol/period   |
+//| MT4 opens via File > Open Offline, with real bars ZeusAI.mq4 and |
+//| the RC/CCI/Jerk indicators can run on exactly as today) directly |
+//| from THIS chart's own M1 bar history -- replacing whatever       |
+//| third-party tool currently builds the live Renko chart and is    |
+//| producing duplicate (100%-identical) consecutive bricks.         |
+//|                                                                  |
+//| Attach this to an M1 chart for the symbol you want Renko built   |
+//| from. On attach it rebuilds the ENTIRE brick history from        |
+//| scratch from the M1 bars already loaded on that chart, writes    |
+//| it out as a brand-new offline chart, then keeps appending new    |
+//| bricks live as new M1 bars close.                                |
+//|                                                                  |
+//| WHY THIS CAN'T PRODUCE DUPLICATE BRICKS                          |
+//| Every brick's Open equals the PRIOR brick's Close exactly, and   |
+//| its Close is always prior-close +/- exactly one BrickSizePoints. |
+//| Two consecutive bricks can therefore never have identical O/C --|
+//| it's mathematically impossible under this construction, unlike  |
+//| whatever bug is causing it in the current tool.                 |
+//|                                                                  |
+//| WICKS / REVERSAL BEHAVIOUR                                       |
+//| Matches the REAL offline chart's known behaviour in this project |
+//| (see Renko_OHLC_HistoryDump.mq4 / wick_reversal_generator.py):   |
+//| a brick's body (Open/Close) always steps by exactly one brick    |
+//| size, but its High/Low additionally record the furthest price    |
+//| excursion seen while that brick was still forming (tracked tick- |
+//| by-tick within each M1 bar via Open->Low->High->Close or         |
+//| Open->High->Low->Close, depending on whether the M1 bar was      |
+//| bullish or bearish) -- this is exactly what produces a genuine   |
+//| reversal wick below/above the previous opposite-direction        |
+//| brick's close, the same pattern RenkoWickReversal.mq4 detects.   |
+//| No special "2x reversal" rule is coded separately -- it falls    |
+//| out naturally: reversing after a run always requires crossing    |
+//| back through whatever extra distance price had travelled before. |
+//|                                                                  |
+//| IMPORTANT -- TEST BEFORE POINTING AT THE LIVE SETUP               |
+//| The binary .hst file format and FileOpenHistory()'s target       |
+//| folder are standard, documented MT4 mechanics, but this has not  |
+//| been run against a live terminal. Attach it to a throwaway       |
+//| symbol/chart first, confirm File > Open Offline shows a clean,   |
+//| correct Renko chart with no duplicate bricks, before relying on  |
+//| it for the real-money setup.                                     |
+//+------------------------------------------------------------------+
+#property copyright "Zeus AI project"
+#property strict
+#property indicator_chart_window
+#property indicator_buffers 1
+#property indicator_plots   1
+#property indicator_label1  "RenkoChartBuilder"
+
+input int    BrickSizePoints     = 200;   // 20 pips on a 3-digit USDJPY broker -- keep in sync with ZeusAI.mq4's BrickSizePoints
+input string TargetSymbolName    = "";    // blank = "<ChartSymbol>RK", e.g. USDJPYRK
+input int    TargetPeriodMinutes = 1;     // nominal timeframe tag for the offline chart file (bricks are event-based, this is just the file's period field)
+input int    MaxM1HistoryBars    = 0;     // 0 = use every M1 bar this chart has loaded
+input bool   VerboseLog          = true;
+
+double DummyBuffer[];
+
+// brick series kept fully in memory and rewritten to the offline history
+// file in full every time a new brick confirms -- Renko bricks on a 20-pip
+// chart form only a handful of times a day, so a full rewrite is cheap and
+// avoids any partial/incremental-append corruption risk.
+datetime BrickTime[];
+double   BrickOpen[];
+double   BrickHigh[];
+double   BrickLow[];
+double   BrickClose[];
+
+double   g_brickSize        = 0;
+double   g_lastClose        = 0;
+double   g_runHigh          = 0;
+double   g_runLow           = 0;
+bool     g_haveBaseline      = false;
+int      g_emittedThisBar    = 0;   // bricks already stamped for the M1 bar currently being processed
+
+datetime g_lastProcessedTime = 0;   // open time of the newest M1 bar already folded into the bricks
+string   g_targetSymbol      = "";
+string   g_histFileName      = "";
+
+int OnInit()
+{
+   SetIndexBuffer(0, DummyBuffer);
+   PlotIndexSetInteger(0, PLOT_DRAW_TYPE, DRAW_NONE);
+
+   if(Bars < 3)
+   {
+      Alert("RenkoChartBuilder: almost no M1 bars loaded on this chart. Scroll back to force MT4 to download more history, then reattach.");
+      return(INIT_FAILED);
+   }
+
+   g_brickSize     = BrickSizePoints * Point;
+   g_targetSymbol  = (TargetSymbolName == "") ? (Symbol() + "RK") : TargetSymbolName;
+   g_histFileName  = g_targetSymbol + IntegerToString(TargetPeriodMinutes) + ".hst";
+
+   Print("RenkoChartBuilder: building ", g_targetSymbol, " (brick=", BrickSizePoints,
+         " pts / ", DoubleToStr(g_brickSize, Digits), ") from ", Symbol(),
+         " M1 history (", Bars, " bars loaded) into ", g_histFileName);
+
+   RebuildFromScratch();
+   WriteHistoryFile();
+
+   Comment("RenkoChartBuilder running.\n",
+           "Source: ", Symbol(), " M1\n",
+           "Target offline symbol: ", g_targetSymbol, "\n",
+           "Bricks built: ", ArraySize(BrickClose), "\n",
+           "Open it via File > Open Offline > ", g_targetSymbol, ", ", TargetPeriodMinutes, " min.");
+
+   return(INIT_SUCCEEDED);
+}
+
+void OnDeinit(const int reason)
+{
+   Comment("");
+}
+
+int OnCalculate(const int rates_total, const int prev_calculated, const datetime &time[],
+                const double &open[], const double &high[], const double &low[],
+                const double &close[], const long &tick_volume[], const long &volume[],
+                const int &spread[])
+{
+   // Deliberately ignore the OnCalculate() array parameters and use the
+   // classic MQL4 series arrays instead (Time[]/Open[]/.../Close[]), same
+   // convention ZeusAI.mq4 already uses -- shift 1 is the last FULLY
+   // CLOSED M1 bar, shift 0 is still forming and is never processed.
+   if(Time[1] == g_lastProcessedTime)
+      return(rates_total);
+
+   int countBefore = ArraySize(BrickClose);
+
+   // Collect every newly closed bar since the last one we processed, oldest
+   // first (covers normal single-bar ticks and any gap after a restart).
+   int newest = 1;
+   int oldest = newest;
+   bool foundBookmark = false;
+   while(oldest < Bars - 1)
+   {
+      if(Time[oldest] == g_lastProcessedTime)
+      {
+         foundBookmark = true;
+         break;
+      }
+      oldest++;
+   }
+
+   if(!foundBookmark)
+   {
+      // Our last-processed bar has fallen out of the loaded history window
+      // (indicator was off longer than the chart's history depth) -- an
+      // incremental catch-up from here would feed stale bars against an
+      // already-advanced brick state. Safer to rebuild clean from scratch.
+      if(VerboseLog)
+         Print("RenkoChartBuilder: lost incremental bookmark, doing a full rebuild.");
+      RebuildFromScratch();
+      WriteHistoryFile();
+      return(rates_total);
+   }
+
+   oldest--; // step past the already-processed bookmark bar itself
+
+   for(int i = oldest; i >= newest; i--)
+      ProcessM1Bar(Time[i], Open[i], High[i], Low[i], Close[i]);
+
+   g_lastProcessedTime = Time[1];
+
+   if(ArraySize(BrickClose) > countBefore)
+   {
+      WriteHistoryFile();
+      if(VerboseLog)
+         Print("RenkoChartBuilder: ", ArraySize(BrickClose) - countBefore,
+               " new brick(s), total=", ArraySize(BrickClose));
+   }
+
+   return(rates_total);
+}
+
+//+------------------------------------------------------------------+
+//| Rebuilds the entire brick series from scratch from every M1 bar  |
+//| currently loaded on this chart (oldest to newest, shift 0        |
+//| excluded as still-forming) -- this is what makes every reattach/ |
+//| recompile a clean, deterministic "Renko reset".                  |
+//+------------------------------------------------------------------+
+void RebuildFromScratch()
+{
+   ArrayResize(BrickTime, 0);
+   ArrayResize(BrickOpen, 0);
+   ArrayResize(BrickHigh, 0);
+   ArrayResize(BrickLow, 0);
+   ArrayResize(BrickClose, 0);
+   g_haveBaseline = false;
+
+   int startShift = Bars - 1;
+   if(MaxM1HistoryBars > 0 && MaxM1HistoryBars < startShift)
+      startShift = MaxM1HistoryBars;
+
+   for(int i = startShift; i >= 1; i--)
+      ProcessM1Bar(Time[i], Open[i], High[i], Low[i], Close[i]);
+
+   g_lastProcessedTime = Time[1];
+}
+
+//+------------------------------------------------------------------+
+//| Feeds one closed M1 bar's OHLC into the brick state machine.     |
+//| Walks the bar's own O->L->H->C (bullish) or O->H->L->C (bearish) |
+//| path as four successive "ticks" -- the closest approximation of |
+//| the real intrabar path available from M1 bars alone -- so a      |
+//| single bar that crosses several brick thresholds emits several   |
+//| bricks, and the true wick (the furthest excursion while a brick   |
+//| was still forming, which is what lets a reversal brick's Low/High |
+//| actually pierce past the previous opposite brick's Close) is      |
+//| tracked rather than collapsed to just the brick's own body.       |
+//+------------------------------------------------------------------+
+void ProcessM1Bar(datetime barTime, double o, double h, double l, double c)
+{
+   if(!g_haveBaseline)
+   {
+      g_lastClose = o;
+      g_runHigh   = o;
+      g_runLow    = o;
+      g_haveBaseline = true;
+   }
+
+   g_emittedThisBar = 0;
+
+   double path[4];
+   if(c >= o) { path[0] = o; path[1] = l; path[2] = h; path[3] = c; }
+   else       { path[0] = o; path[1] = h; path[2] = l; path[3] = c; }
+
+   for(int p = 0; p < 4; p++)
+   {
+      double price = path[p];
+      g_runHigh = MathMax(g_runHigh, price);
+      g_runLow  = MathMin(g_runLow,  price);
+
+      bool firstEmission = true;
+      while(true)
+      {
+         double diff = price - g_lastClose;
+
+         if(diff >= g_brickSize)
+         {
+            double newClose  = g_lastClose + g_brickSize;
+            double brickHigh = firstEmission ? MathMax(g_runHigh, newClose)   : newClose;
+            double brickLow  = firstEmission ? MathMin(g_runLow,  g_lastClose) : g_lastClose;
+            AppendBrick(barTime, g_lastClose, brickHigh, brickLow, newClose);
+            g_lastClose = newClose;
+            g_runHigh   = newClose;
+            g_runLow    = newClose;
+            firstEmission = false;
+         }
+         else if(-diff >= g_brickSize)
+         {
+            double newClose  = g_lastClose - g_brickSize;
+            double brickHigh = firstEmission ? MathMax(g_runHigh, g_lastClose) : g_lastClose;
+            double brickLow  = firstEmission ? MathMin(g_runLow,  newClose)    : newClose;
+            AppendBrick(barTime, g_lastClose, brickHigh, brickLow, newClose);
+            g_lastClose = newClose;
+            g_runHigh   = newClose;
+            g_runLow    = newClose;
+            firstEmission = false;
+         }
+         else
+            break;
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Appends one confirmed brick. Bricks born from the same M1 bar    |
+//| (a jump spanning several brick widths at once) get their         |
+//| timestamp staggered by a second each so every bar in the offline  |
+//| history file has a strictly increasing, unique time -- required   |
+//| by the .hst format, and harmless since Renko time is nominal      |
+//| anyway.                                                            |
+//+------------------------------------------------------------------+
+void AppendBrick(datetime barTime, double o, double h, double l, double c)
+{
+   datetime stamp = barTime + g_emittedThisBar;
+   g_emittedThisBar++;
+
+   int n = ArraySize(BrickClose);
+   if(n > 0 && stamp <= BrickTime[n - 1])
+      stamp = BrickTime[n - 1] + 1;
+
+   ArrayResize(BrickTime,  n + 1);
+   ArrayResize(BrickOpen,  n + 1);
+   ArrayResize(BrickHigh,  n + 1);
+   ArrayResize(BrickLow,   n + 1);
+   ArrayResize(BrickClose, n + 1);
+
+   BrickTime[n]  = stamp;
+   BrickOpen[n]  = o;
+   BrickHigh[n]  = h;
+   BrickLow[n]   = l;
+   BrickClose[n] = c;
+}
+
+//+------------------------------------------------------------------+
+//| Writes the full brick series out as a standard MT4 offline-chart |
+//| history file (.hst, version 400: 148-byte header + 44-byte       |
+//| records of time/open/low/high/close/volume) via FileOpenHistory, |
+//| MT4's built-in API for writing into the terminal's own history    |
+//| folder. Overwrites the whole file every call -- see the note at   |
+//| the top of this file about full-rewrite-on-every-brick.           |
+//+------------------------------------------------------------------+
+void WriteHistoryFile()
+{
+   int h = FileOpenHistory(g_histFileName, FILE_BIN | FILE_WRITE);
+   if(h == INVALID_HANDLE)
+   {
+      Print("RenkoChartBuilder: FileOpenHistory(", g_histFileName, ") failed, err=", GetLastError());
+      return;
+   }
+
+   FileWriteInteger(h, 400, 4);                        // version
+   FileWriteString(h, "RenkoChartBuilder", 64);        // copyright[64]
+   FileWriteString(h, g_targetSymbol, 12);             // symbol[12]
+   FileWriteInteger(h, TargetPeriodMinutes, 4);        // period
+   FileWriteInteger(h, Digits, 4);                     // digits
+   FileWriteInteger(h, (int)TimeCurrent(), 4);         // timesign
+   FileWriteInteger(h, (int)TimeCurrent(), 4);         // lastsync
+   for(int u = 0; u < 13; u++)
+      FileWriteInteger(h, 0, 4);                       // unused[13]
+
+   int n = ArraySize(BrickClose);
+   for(int i = 0; i < n; i++)
+   {
+      FileWriteInteger(h, (int)BrickTime[i], 4);
+      FileWriteDouble(h, BrickOpen[i]);
+      FileWriteDouble(h, BrickLow[i]);
+      FileWriteDouble(h, BrickHigh[i]);
+      FileWriteDouble(h, BrickClose[i]);
+      FileWriteDouble(h, 0.0);                         // volume
+   }
+
+   FileClose(h);
+}
+//+------------------------------------------------------------------+
