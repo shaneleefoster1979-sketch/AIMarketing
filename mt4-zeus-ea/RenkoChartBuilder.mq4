@@ -41,6 +41,14 @@
 //| brick in the new direction), matching how real Renko reversals   |
 //| look.                                                             |
 //|                                                                  |
+//| RENKO-RESET HANDSHAKE                                              |
+//| ZeusAI.mq4 refuses new entries after a restart until a             |
+//| "renko_ready.txt" flag shows up in the Common Files folder -- the  |
+//| hook the old manual "Renko Reset script" used to signal a freshly  |
+//| rebuilt, trustworthy chart. This writes that flag itself after     |
+//| every full rebuild (SignalRenkoReady input), so no separate manual |
+//| step is needed once ZeusAI is pointed at this chart.               |
+//|                                                                    |
 //| LIVE REFRESH                                                      |
 //| File > Open Offline loads a static snapshot of the history file   |
 //| at open time -- MT4 does not watch it for changes afterward. So   |
@@ -69,7 +77,15 @@ input string TargetSymbolName    = "";    // blank = reuse THIS chart's own symb
 input int    TargetPeriodMinutes = 200;   // the offline chart's "period" tag -- MUST be a non-standard value (not 1,2,3,4,5,6,10,12,15,20,30,60,120,180,240,360,480,720,1440,10080,43200) or it will collide with and overwrite a REAL timeframe's history for this symbol
 input int    MaxM1HistoryBars    = 0;     // 0 = use every M1 bar this chart has loaded
 input int    LiveRefreshSeconds  = 1;     // how often the still-forming brick's live price is pushed to the chart
+input bool   SignalRenkoReady    = true;  // write ZeusAI.mq4's "renko_ready.txt" unlock flag after every full rebuild -- replaces the old manual "Renko Reset script" step
 input bool   VerboseLog          = true;
+
+// ZeusAI.mq4 refuses new entries after a restart until this flag file shows
+// up in the Common Files folder -- it's the hook the old manual "Renko
+// Reset script" used to tell the EA "the chart just got rebuilt, trust it
+// now". Writing it ourselves after a full rebuild removes that manual step
+// entirely for this chart.
+string RENKO_READY_FLAG = "renko_ready.txt";
 
 // Bump this string whenever the brick-construction logic changes, and
 // check it in the chart comment/Experts log after any update -- replacing
@@ -261,6 +277,20 @@ void RebuildFromScratch()
       ProcessM1Bar(Time[i], Open[i], High[i], Low[i], Close[i]);
 
    g_lastProcessedTime = Time[1];
+
+   if(SignalRenkoReady)
+   {
+      int rf = FileOpen(RENKO_READY_FLAG, FILE_WRITE | FILE_TXT | FILE_COMMON);
+      if(rf != INVALID_HANDLE)
+      {
+         FileWriteString(rf, "ready " + TimeToStr(TimeCurrent(), TIME_DATE | TIME_SECONDS));
+         FileClose(rf);
+         if(VerboseLog)
+            Print("RenkoChartBuilder: wrote ", RENKO_READY_FLAG, " -- ZeusAI can unlock entries on this rebuild.");
+      }
+      else if(VerboseLog)
+         Print("RenkoChartBuilder: failed to write ", RENKO_READY_FLAG, ", err=", GetLastError());
+   }
 }
 
 //+------------------------------------------------------------------+
