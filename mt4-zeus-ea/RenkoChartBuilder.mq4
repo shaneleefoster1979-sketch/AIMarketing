@@ -52,10 +52,21 @@
 #property indicator_label1  "RenkoChartBuilder"
 
 input int    BrickSizePoints     = 200;   // 20 pips on a 3-digit USDJPY broker -- keep in sync with ZeusAI.mq4's BrickSizePoints
-input string TargetSymbolName    = "";    // blank = "<ChartSymbol>RK", e.g. USDJPYRK
-input int    TargetPeriodMinutes = 1;     // nominal timeframe tag for the offline chart file (bricks are event-based, this is just the file's period field)
+input string TargetSymbolName    = "";    // blank = reuse THIS chart's own symbol (e.g. USDJPY) -- see note below on why
+input int    TargetPeriodMinutes = 200;   // the offline chart's "period" tag -- MUST be a non-standard value (not 1,2,3,4,5,6,10,12,15,20,30,60,120,180,240,360,480,720,1440,10080,43200) or it will collide with and overwrite a REAL timeframe's history for this symbol
 input int    MaxM1HistoryBars    = 0;     // 0 = use every M1 bar this chart has loaded
 input bool   VerboseLog          = true;
+
+// MT4's "File > Open Offline" dialog only lists symbols it already knows
+// about from its own symbol database -- a brand-new, made-up symbol name
+// (e.g. "USDJPYRK") has no such entry, so even a perfectly-formed .hst file
+// for it never shows up there (this isn't a binary-format bug, MT4 simply
+// never supported true custom symbols the way MT5 does). The standard way
+// around this: reuse the REAL symbol name and give it a non-standard
+// PERIOD instead -- MT4 lists an existing symbol under any period at all,
+// standard or not. That's why TargetSymbolName defaults to blank (-> reuse
+// Symbol()) rather than inventing a new name.
+int STANDARD_PERIODS[] = {1,2,3,4,5,6,10,12,15,20,30,60,120,180,240,360,480,720,1440,10080,43200};
 
 double DummyBuffer[];
 
@@ -91,8 +102,18 @@ int OnInit()
       return(INIT_FAILED);
    }
 
+   for(int s = 0; s < ArraySize(STANDARD_PERIODS); s++)
+   {
+      if(TargetPeriodMinutes == STANDARD_PERIODS[s])
+      {
+         Alert("RenkoChartBuilder: TargetPeriodMinutes=", TargetPeriodMinutes,
+               " is a REAL MT4 timeframe. Refusing to run -- this would overwrite genuine chart history. Pick a non-standard value instead.");
+         return(INIT_FAILED);
+      }
+   }
+
    g_brickSize     = BrickSizePoints * Point;
-   g_targetSymbol  = (TargetSymbolName == "") ? (Symbol() + "RK") : TargetSymbolName;
+   g_targetSymbol  = (TargetSymbolName == "") ? Symbol() : TargetSymbolName;
    g_histFileName  = g_targetSymbol + IntegerToString(TargetPeriodMinutes) + ".hst";
 
    Print("RenkoChartBuilder: building ", g_targetSymbol, " (brick=", BrickSizePoints,
