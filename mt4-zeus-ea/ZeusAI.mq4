@@ -92,15 +92,19 @@ void LogTrades()
 // |   Zeus EA                                                         |
 // |   VIRTUAL SL/TP + PERSISTENT STATE (survives MT4 restart)        |
 // |                                                                  |
-// |   Entry: RC AND the Jerk Indicator must AGREE in sign,           |
-// |   confirmed by brick direction, on candle close. If UseCCIFilter |
-// |   is on, that direction is also gated (not set) by CCI: a BUY    |
-// |   needs CCI < 0, a SELL needs CCI > 0. If UseRC96Filter is on,   |
-// |   a second, slower RC reading at RC_SecondaryPeriod must ALSO    |
-// |   agree with that same direction before entry is permitted.     |
+// |   "Jerk Test B" rule: RC(96) ALONE sets entry direction,          |
+// |   confirmed by brick direction, on candle close. Jerk is a pure  |
+// |   on/off GATE, not a direction source: Test B requires Jerk < 0  |
+// |   (both buy and sell entries only fire when Jerk confirms the    |
+// |   sell side) before a trade is allowed, if UseJerkFilter is on.  |
+// |   No CCI, no second RC period -- RC(96) is the only RC reading   |
+// |   anywhere in this file now (RC(8) removed entirely after        |
+// |   confirmed real repainting on the live chart).                 |
 // |                                                                  |
 // |   All SL, BE, and TP checks fire at candle close only.          |
-// |   RC exit signal fires every tick (direction change).            |
+// |   RC exit signal fires every tick (direction change), gated by   |
+// |   brick confirmation only -- no Jerk, no CCI in the exit, same   |
+// |   as Test B's own backtested exit.                               |
 // |                                                                  |
 // |   Money management:                                              |
 // |   3% total risk per signal split across 4 trades:               |
@@ -113,8 +117,10 @@ void LogTrades()
 // |   Gap handling: if price gaps over SL the trade closes on        |
 // |   that same candle close - no separate gap logic needed.         |
 // |                                                                  |
-// |   ReadyToTrade: waits for RC to cycle through opposite           |
-// |   direction before allowing first entry on attach.               |
+// |   ReadyToTrade: no longer waits for anything on a fresh attach   |
+// |   (the restart RC/Jerk-flip wait was removed). It still gets set |
+// |   false after a MANUAL close, where re-entry waits for Jerk      |
+// |   alone to flip (RC dropped from that check too).                |
 // +------------------------------------------------------------------+
 #property strict
 #include "zeus_ai_weights.mqh"
@@ -152,20 +158,15 @@ input bool   Trade1Enabled         = true;
 input bool   Trade2Enabled         = true;
 input bool   Trade3Enabled         = true;
 input bool   Trade4Enabled         = true;
-input int    RC_Period             = 7;     // Range Cycle period
-input bool   UseJerkFilter         = true;  // Require Jerk Indicator to AGREE with RC (Jerk>0=buy side, Jerk<0=sell side -- SAME sign as RC, see Jerk_Dir())
+input int    RC_Period             = 96;    // Range Cycle period -- RC(8) removed entirely (confirmed repainting on the live chart via RC_RepaintSnapshot.mq4); RC(96) is now the ONLY RC reading anywhere in this file, both for entry direction and the exit flip.
+input bool   UseJerkFilter         = true;  // "Jerk Test B": a pure on/off GATE, not a direction source -- RC(96) alone sets entryDir; this only permits the trade when Jerk < 0 (both buy and sell entries require Jerk confirming the sell side, per Test B's own backtested design). Exit does NOT use Jerk at all (matches Test B's exit exactly).
 input string Jerk_IndicatorName    = "Jerk Indicator"; // exact name iCustom() loads by -- include a subfolder prefix (e.g. "Market\\Jerk Indicator") if it's not directly in MQL4/Indicators
 input int    Jerk_PolarityCriterion = 0;    // confirmed via Jerk_Probe.mq4: matches "Signal Polarity Criterion" = Jerk_Acceleration
 input int    Jerk_PriceData         = 1;    // confirmed via Jerk_Probe.mq4: matches "Select Price Data" = Bar_Close
 input int    Jerk_LPD_Period        = 5;    // must match the real Jerk Indicator's LPD Period input -- changed from 32 to 5 after the period sweep showed 5 as the clear best performer (dev 69.5% WR, lockbox 71.9% WR, lockbox WR higher than dev)
 input int    Jerk_Buffer            = 5;    // confirmed buffer index -- the only colored (DeepSkyBlue) line
 input double Jerk_ClampMax          = 25.0; // raw value is clamped to +-this before use, matching the indicator's own fixed scale
-input bool   UseCCIFilter          = true;  // Gate (not a direction source): blocks a BUY unless CCI < 0, blocks a SELL unless CCI > 0. RC+Jerk still set entryDir as before; this only permits/blocks it. Uses MT4's native built-in iCCI() -- same formula as MetaQuotes' stock CCI.mq4 (typical price, 0.015 constant), no custom indicator needed. Turned ON after a dev/lockbox backtest comparison showed it raising win rate on BOTH splits (dev 84.0%->88.8%, lockbox 74.5%->81.1%) -- see cci_gate_test.py in the backtest repo.
-input int    CCI_Period            = 14;    // standard CCI period
-input bool   UseRC96Filter         = true;  // Gate (not a direction source): require a SECOND, slower RC reading at RC_SecondaryPeriod to AGREE with the primary RC(RC_Period)+Jerk entry direction. A spurious single-brick RC repaint on the fast period is far less likely to also coincide with the slow period agreeing, so this targets the repaint problem directly, not just adds another independent opinion. Turned ON after a dev/lockbox backtest (rc8_rc96_jerk_cci_test.py) showed lockbox win rate climbing from 85.0% to 95.3% (at the cost of roughly 60% fewer trades and proportionally lower compounding) -- validated on only ~8.6 months of lockbox data, treat as promising, not proven.
-input int    RC_SecondaryPeriod    = 96;    // the slower RC period used for the UseRC96Filter confirmation -- the Range Cycle indicator's own default setting
 input bool   AllowNewEntries       = true;  // Uncheck to pause entries after manual close
-input bool   TrustInitialDirection = false; // Set true on THIS attach only when you judge the current RC/Jerk direction is already valid (e.g. price resuming its main trend) -- skips waiting for RC or Jerk to flip away from their reading at attach before the first trade. Set back to false afterward; this is a one-time-per-attach manual call, not a standing setting.
 input bool   BypassRenkoResetGate   = false; // TESTER ONLY: skip the Renko-reset unlock handshake (leave false for live)
 input int    RenkoResetTimeoutSeconds = 60; // Auto-unlock entries if Renko Reset script hasn't run within this many seconds
 input double MaxLotsPerTrade       = 50.0;  // Broker max lot size per trade
@@ -189,13 +190,13 @@ bool BreakEvenTriggered = false;
 bool T1_WasOpen         = false;
 // knownTickets array tracks open trades for manual close detection
 
-// ReadyToTrade: prevents mid-cycle entry on attach.
-// Records RC AND Jerk direction at load. Arms (OR logic) as soon as
-// EITHER RC or Jerk has moved to the OPPOSITE direction from its own
-// load-time reading at least once since load.
+// ReadyToTrade: true immediately on a fresh attach with no open trades --
+// the old restart RC/Jerk-flip wait was removed entirely. Still gated by
+// the Renko-reset handshake (GATE 3, via ManualUnlocked, independent of
+// this flag now) and by StartupLockout's timer when trades were already
+// open on restart. Goes false again only after a manual close, and is
+// re-armed by Jerk (alone, not RC) flipping -- see WaitingForNewCycle.
 bool ReadyToTrade         = false;
-int  InitialRC_Direction  = 0;
-int  InitialJerk_Direction = 0;
 
 // Entry and exit are gated by the just-closed brick direction (matching the
 // trade) and the Jerk filter. No multi-brick confirmation state is needed.
@@ -226,9 +227,10 @@ int      CHART_SETTLE_SECONDS = 120; // same duration as LOCKOUT_MINUTES, for co
 datetime NoTradesGateStartTime = 0;
 
 // Manual close detection
-// Tracks open tickets - if one disappears without EA closing it = manual close
+// Tracks open tickets - if one disappears without EA closing it = manual close.
+// Re-entry after a manual close now waits for Jerk ALONE to flip (RC dropped
+// from this check -- RC no longer gates re-entry timing, only direction).
 bool     WaitingForNewCycle    = false;
-int      CycleWaitDirection    = 0;
 int      JerkCycleWaitDirection = 0;
 bool     CycleSawOpposite      = false;
 int      knownTickets[];
@@ -578,11 +580,9 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-11-15 | RC + Jerk dual-agreement direction | AI temporarily OFF pending Jerk retrain ===");
+   Print("=== ZEUS AI BUILD 2026-12-10 | Jerk Test B: RC(96) alone + brick, Jerk<0 pure gate, no CCI | AI temporarily OFF pending Jerk retrain ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
-   InitialRC_Direction  = 0;
-   InitialJerk_Direction = 0;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
    RestoreStateFromGlobalVariables();
    AI_RefBalanceFile = "ZeusAI_refbalance_" + IntegerToString(MagicNumber) + ".txt";
@@ -648,47 +648,17 @@ int OnInit()
       FileDelete(UNLOCK_FLAG, FILE_COMMON);
 
    ManualUnlocked = false;
-   ReadyToTrade   = false;
+   // ReadyToTrade is no longer gated on an RC/Jerk flip at startup -- set
+   // true immediately. The Renko-reset handshake (GATE 3) still applies
+   // independently, via ManualUnlocked, so this doesn't skip that check.
+   ReadyToTrade   = true;
    NoTradesGateStartTime = TimeCurrent();
    Print("EA: No open trades on restart.",
          " Waiting for Renko Reset script to run before allowing entries.");
    Print("EA: Run Renko_Reset script then entries will unlock automatically.");
    Print("EA: If the script isn't run within ", RenkoResetTimeoutSeconds,
          "s, entries will auto-unlock anyway.");
-
-   // Record the current RC direction at load time
-   if(rc > 0)       InitialRC_Direction =  1;
-   else if(rc < 0)  InitialRC_Direction = -1;
-   else             InitialRC_Direction =  0;
-
-   // Record the current Jerk direction at load time too (OR logic with RC
-   // below -- either one flipping is enough to arm). Already warmed up
-   // above, same as RC.
-   double jerkAtLoad = GetJerk_Value(1);
-   InitialJerk_Direction = Jerk_Dir(jerkAtLoad);
-
-   // Arm immediately if EITHER side was neutral at load -- nothing to wait
-   // for on that side, mirrors RC's own original immediate-arm behavior,
-   // now applied per-indicator under the OR rule.
-   if(TrustInitialDirection)
-   {
-      ReadyToTrade = true;
-      Print("EA: ReadyToTrade immediately - TrustInitialDirection is on for this attach. "
-            "RC dir=", InitialRC_Direction, " Jerk dir=", InitialJerk_Direction,
-            " will be traded as-is without waiting for a flip. Remember to turn this back off.");
-   }
-   else if(InitialRC_Direction == 0 || InitialJerk_Direction == 0)
-   {
-      ReadyToTrade = true;
-      Print("EA: ReadyToTrade immediately - RC dir=", InitialRC_Direction,
-            " Jerk dir=", InitialJerk_Direction, " (one or both neutral on load).");
-   }
-   else
-   {
-      Print("EA: RC direction on load = ", InitialRC_Direction,
-            ", Jerk direction on load = ", InitialJerk_Direction,
-            " - waiting for EITHER to flip before entering.");
-   }
+   Print("EA: ReadyToTrade immediately - restart RC/Jerk-flip wait removed.");
 
    return(INIT_SUCCEEDED);
 }
@@ -777,39 +747,6 @@ double GetRC_MaroonLine(int shift)
    return iCustom(NULL, 0, "Range Cycle Indicator", 0, 0, RC_Period, 2, shift);
 }
 
-// Same reads/combination logic as GetRC_Value(), but for an ARBITRARY RC
-// period -- used by UseRC96Filter to read RC_SecondaryPeriod without
-// touching the primary RC_Period the rest of the file uses. Always shift 1
-// (last fully closed brick), same reasoning as GetRC_Value().
-double GetRC_Value_ForPeriod(int period)
-{
-   double blue   = iCustom(NULL, 0, "Range Cycle Indicator", 0, 0, period, 1, 1);
-   double maroon = iCustom(NULL, 0, "Range Cycle Indicator", 0, 0, period, 2, 1);
-   bool   blueOn   = (blue   != EMPTY_VALUE && blue   != 0.0);
-   bool   maroonOn = (maroon != EMPTY_VALUE && maroon != 0.0);
-
-   if(blueOn && !maroonOn) return  MathAbs(blue);
-   if(maroonOn && !blueOn) return -MathAbs(maroon);
-   if(blueOn && maroonOn)
-   {
-      if(MathAbs(blue) >= MathAbs(maroon)) return  MathAbs(blue);
-      return -MathAbs(maroon);
-   }
-   return 0;
-}
-
-// RC96_AgreesWithDirection(): a GATE, not a direction source -- same
-// contract as CCI_AllowsDirection(). dir is the direction RC(RC_Period)+Jerk
-// already decided on; this only vetoes it if the slower RC reading
-// disagrees (or is itself neutral/undefined).
-bool RC96_AgreesWithDirection(int dir)
-{
-   if(dir == 0) return false;
-   double rc96 = GetRC_Value_ForPeriod(RC_SecondaryPeriod);
-   int rc96Dir = (rc96 > 0) ? 1 : (rc96 < 0) ? -1 : 0;
-   return (rc96Dir == dir);
-}
-
 // Direction of the just-closed brick (shift 1). Shift 0 on this chart is a
 // live brick that is still open/forming -- confirmed directly (its close
 // keeps moving until the next brick opens) -- so it can flip color or drift
@@ -862,26 +799,6 @@ int Jerk_Dir(double jerk)
    if(jerk >  0) return  1; // Jerk above zero -> buy side
    if(jerk <  0) return -1; // Jerk below zero -> sell side
    return 0;
-}
-
-// GetCCI_Value(): native MT4 built-in CCI, typical price ((H+L+C)/3), same
-// formula as MetaQuotes' stock CCI.mq4 -- no custom indicator file needed.
-double GetCCI_Value(int shift)
-{
-   return iCCI(NULL, 0, CCI_Period, PRICE_TYPICAL, shift);
-}
-
-// CCI_AllowsDirection(): a GATE, not a direction source -- unlike Jerk_Dir(),
-// this never sets entryDir itself. RC+Jerk still decide BUY vs SELL; this
-// only vetoes it. Per the backtest request: CCI < 0 permits a BUY, CCI > 0
-// permits a SELL (the inverse of CCI's usual "overbought/oversold" reading --
-// intentional, testing the contrarian side). CCI == 0 permits neither.
-bool CCI_AllowsDirection(int dir, double cci)
-{
-   if(cci == EMPTY_VALUE) return false;
-   if(dir == 1)  return (cci < 0); // buy only permitted when CCI below zero
-   if(dir == -1) return (cci > 0); // sell only permitted when CCI above zero
-   return false;
 }
 
 // +------------------------------------------------------------------+
@@ -1705,8 +1622,12 @@ void OnTick()
    // GATE 3: Manual unlock required after restart with no open trades
    // Blocks entries until Renko Reset script runs, OR auto-releases
    // after RenkoResetTimeoutSeconds if the script isn't run in time.
+   // Checked on ManualUnlocked alone now -- ReadyToTrade is always true
+   // immediately after a no-trades restart, so it no longer doubles as
+   // this gate's condition (it used to, incidentally, via the old
+   // RC/Jerk-flip wait keeping ReadyToTrade false for a while).
    // ================================================================
-   if(!ManualUnlocked && !ReadyToTrade && CountTrades() == 0)
+   if(!ManualUnlocked && CountTrades() == 0)
    {
       if(BypassRenkoResetGate)
       {
@@ -1748,78 +1669,42 @@ void OnTick()
          }
          if(!stillOpen)
          {
-            // This ticket disappeared without EA removing it = manual close
-            double rcAtClose   = GetRC_Value();
+            // This ticket disappeared without EA removing it = manual close.
+            // Only Jerk's flip gates re-entry now -- RC dropped from this
+            // check (RC no longer gates re-entry timing, only direction).
             double jerkAtClose = GetJerk_Value(1);
             WaitingForNewCycle     = true;
-            CycleWaitDirection     = (rcAtClose > 0) ? 1 : -1;
             JerkCycleWaitDirection = Jerk_Dir(jerkAtClose);
             ReadyToTrade       = false;
             knownTicketCount   = 0;
             ArrayResize(knownTickets, 0);
             Print("EA: Manual close detected (ticket ", knownTickets[ki],
-                  " missing). RC dir=", CycleWaitDirection,
-                  " Jerk dir=", JerkCycleWaitDirection,
-                  ". Waiting for EITHER to flip before re-entry.");
+                  " missing). Jerk dir=", JerkCycleWaitDirection,
+                  ". Waiting for Jerk to flip before re-entry.");
             break;
          }
       }
    }
 
    // ================================================================
-   // NEW CYCLE WAIT: blocks entries until EITHER RC or Jerk flips direction
-   // once (OR logic, same rule as ReadyToTrade on attach) -- either one
-   // flipping is enough, they no longer both have to.
+   // NEW CYCLE WAIT: blocks entries until Jerk flips direction once.
+   // RC dropped from this check -- Jerk alone gates re-entry timing now.
    // ================================================================
    if(WaitingForNewCycle)
    {
-      double rcCycle       = GetRC_Value();
-      int    rcDirNow       = (rcCycle > 0) ? 1 : (rcCycle < 0) ? -1 : 0;
-      bool   rcCycleFlipped = (rcDirNow != 0 && rcDirNow != CycleWaitDirection);
-
       double jerkCycle       = GetJerk_Value(1);
       int    jerkDirNow       = Jerk_Dir(jerkCycle);
       bool   jerkCycleFlipped = (jerkDirNow != 0) && (jerkDirNow != JerkCycleWaitDirection);
 
-      if(rcCycleFlipped || jerkCycleFlipped)
+      if(jerkCycleFlipped)
       {
          WaitingForNewCycle = false;
          ReadyToTrade       = true;
-         string cycleReason = "";
-         if(rcCycleFlipped)   cycleReason += "RC flipped to " + IntegerToString(rcDirNow) + ". ";
-         if(jerkCycleFlipped) cycleReason += "Jerk flipped to " + IntegerToString(jerkDirNow) + ".";
-         Print("EA: ", cycleReason, " Manual close cycle reset complete. Re-entry allowed.");
+         Print("EA: Jerk flipped to ", jerkDirNow, ". Manual close cycle reset complete. Re-entry allowed.");
       }
       // Always return while waiting - no SL/TP/entry while waiting for cycle
       // Exception: existing open trades still get managed at candle close below
       if(WaitingForNewCycle && CountTrades() == 0) return;
-   }
-
-   // ================================================================
-   // READY TO TRADE: arms (OR logic) as soon as EITHER RC or Jerk changes
-   // from its own initial-load direction -- either one flipping is
-   // enough, they no longer both have to.
-   // ================================================================
-   if(!ReadyToTrade)
-   {
-      double rcNow    = GetRC_Value();
-      int    rcDirNow = (rcNow > 0) ? 1 : (rcNow < 0) ? -1 : 0;
-      bool   rcFlipped = (rcDirNow != 0 && rcDirNow != InitialRC_Direction);
-
-      double jerkNow    = GetJerk_Value(1);
-      int    jerkDirNow = Jerk_Dir(jerkNow);
-      bool   jerkFlipped = (jerkDirNow != 0) && (jerkDirNow != InitialJerk_Direction);
-
-      if(rcFlipped || jerkFlipped)
-      {
-         ReadyToTrade = true;
-         string reason = "";
-         if(rcFlipped)
-            reason += "RC flipped to " + IntegerToString(rcDirNow) + " from initial " + IntegerToString(InitialRC_Direction) + ". ";
-         if(jerkFlipped)
-            reason += "Jerk flipped to " + IntegerToString(jerkDirNow) + " from initial " + IntegerToString(InitialJerk_Direction) + ".";
-         Print("EA: ReadyToTrade armed. ", reason);
-      }
    }
 
    // ================================================================
@@ -1845,21 +1730,13 @@ void OnTick()
    }
 
    // --- RC EXIT ---
-   // Close trades when RC flips against the open direction, gated by the
-   // reversal-brick and Jerk checks below so exit conditions mirror entry.
-   // The virtual SL remains the independent backstop for genuine reversals.
+   // Close trades when RC(96) flips against the open direction, gated by
+   // brick confirmation only -- matches Test B's own backtested exit
+   // exactly: no Jerk, no CCI involved in the exit at all. The virtual SL
+   // remains the independent backstop for genuine reversals.
    if(CountTrades() > 0)
    {
       double rcExit = GetRC_Value();
-
-      // Jerk exit gate: block the RC reversal exit until Jerk agrees with
-      // the reversal direction. A buy may only be RC-closed when Jerk
-      // confirms sell (Jerk < 0); a sell only when Jerk confirms buy
-      // (Jerk > 0) -- matches the entry rule exactly (both must agree).
-      // SL and TP are unaffected and still fire above - this only holds
-      // back the discretionary RC exit.
-      double jerkExit    = UseJerkFilter ? GetJerk_Value(1) : 0.0;
-      int    jerkExitDir = UseJerkFilter ? Jerk_Dir(jerkExit) : 0;
 
       // Reversal-brick gate: the just-closed brick must print in the reversal
       // direction (bear brick to close a buy, bull brick to close a sell).
@@ -1889,22 +1766,9 @@ void OnTick()
 
          // Reversal-brick gate: close a buy only on a bear brick, a sell
          // only on a bull brick (matches the entry brick-direction rule).
+         // Nothing else gates this exit -- no Jerk, no CCI, per Test B.
          if(OrderType()==OP_BUY  && brickDir != -1) continue;
          if(OrderType()==OP_SELL && brickDir !=  1) continue;
-
-         // Jerk agreement gate: hold the exit until Jerk confirms. Matches
-         // the entry rule exactly so entry and exit stay symmetric -- a
-         // buy closes exactly when the sell entry condition (RC<0 AND
-         // Jerk confirms sell) would fire, and vice versa, so the reversal
-         // happens cleanly on the same bar instead of going flat first.
-         // Buy exits need Jerk confirming sell (-1), sell exits need Jerk
-         // confirming buy (+1).
-         if(UseJerkFilter)
-         {
-            if(jerkExitDir == 0) continue;                       // no clear reading - do not exit
-            if(OrderType()==OP_BUY  && jerkExitDir != -1) continue; // buy exit needs Jerk confirming sell
-            if(OrderType()==OP_SELL && jerkExitDir !=  1) continue; // sell exit needs Jerk confirming buy
-         }
 
          if(qCount < 10)
          {
@@ -1963,35 +1827,22 @@ void OnTick()
       int    dBr    = ClosedBrickDir();
       double dJerk  = UseJerkFilter ? GetJerk_Value(1) : 0.0;
       int    dJerkD = UseJerkFilter ? Jerk_Dir(dJerk) : 0;
-      int    dDir   = 0;
-      if(UseJerkFilter)
-      {
-         if(dRcD < 0 && dJerkD < 0)      dDir = -1;
-         else if(dRcD > 0 && dJerkD > 0) dDir =  1;
-      }
-      else dDir = dRcD;
-      double dCCI    = UseCCIFilter ? GetCCI_Value(1) : 0.0;
-      bool   dCCIOk  = UseCCIFilter ? CCI_AllowsDirection(dDir, dCCI) : true;
-      bool   dRC96Ok = UseRC96Filter ? RC96_AgreesWithDirection(dDir) : true;
+      bool   dJerkGateOk = UseJerkFilter ? (dJerkD == -1) : true;
       Print("ZEUS-ENTRY-STATE bar=", TimeToStr(Time[1], TIME_DATE|TIME_MINUTES),
             " rcDir=", dRcD, " brickDir=", dBr,
             " jerk=", (dJerk==EMPTY_VALUE?"EMPTY":DoubleToStr(dJerk,4)),
-            " jerkDir=", dJerkD,
-            " combinedDir=", dDir, " brickOK=", (dBr==dDir),
-            " cci=", (UseCCIFilter?DoubleToStr(dCCI,2):"off"), " cciOK=", dCCIOk,
-            " rc96OK=", (UseRC96Filter?(string)dRC96Ok:"off"),
+            " jerkDir=", dJerkD, " jerkGateOk=", dJerkGateOk,
+            " brickOK=", (dBr==dRcD),
             " ready=", ReadyToTrade, " waitCycle=", WaitingForNewCycle,
             " trades=", CountTrades(), " allowNew=", AllowNewEntries);
    }
 
-   // --- ENTRY CHECK ---
-   // Direction requires RC and the Jerk Indicator to AGREE:
-   //   RC < 0 (maroon) AND Jerk confirms sell (Jerk < 0)  -> SELL
-   //   RC > 0 (blue)   AND Jerk confirms buy  (Jerk > 0)  -> BUY
-   //   anything else (disagreement, either exactly zero, or no valid Jerk
-   //   read) -> no entry
-   // If UseJerkFilter is off, Jerk is ignored entirely and RC alone sets
-   // direction.
+   // --- ENTRY CHECK (Jerk Test B) ---
+   // RC(96) ALONE sets direction (RC < 0 -> SELL, RC > 0 -> BUY). Jerk is a
+   // pure on/off GATE, not a direction source: if UseJerkFilter is on, a
+   // trade (either direction) is only permitted when Jerk < 0 -- matches
+   // Test B's own backtested design exactly (both buy and sell entries
+   // require Jerk confirming the sell side). No CCI, no second RC period.
    // Still required either way: the just-closed brick must print IN the
    // trade direction (bull brick for a buy, bear brick for a sell) - never
    // enter against the active brick.
@@ -1999,43 +1850,24 @@ void OnTick()
       CountTrades() == 0 && AllowNewEntries)
    {
       double rcEntry  = GetRC_Value();
-      int    rcDir    = (rcEntry > 0) ? 1 : (rcEntry < 0) ? -1 : 0;
+      int    entryDir = (rcEntry > 0) ? 1 : (rcEntry < 0) ? -1 : 0;
       int    brickDir = ClosedBrickDir();
 
-      int    entryDir = 0;
+      bool jerkGateOK = true;
       if(UseJerkFilter)
       {
          double jerk    = GetJerk_Value(1);
          int    jerkDir = Jerk_Dir(jerk);
-         if(rcDir < 0 && jerkDir < 0)      entryDir = -1; // RC bearish AND Jerk confirms sell
-         else if(rcDir > 0 && jerkDir > 0) entryDir =  1; // RC bullish AND Jerk confirms buy
-         // DIAGNOSTIC - Jerk read actually used for this decision.
-         Print("ZEUS-FILTER[PORT] bar=", TimeToStr(Time[1], TIME_DATE|TIME_MINUTES),
-               " c1=", DoubleToStr(Close[1],Digits),
-               " c2=", DoubleToStr(Close[2],Digits),
-               " c10=", DoubleToStr(Close[10],Digits),
-               " bars=", Bars,
-               " rcDir=", rcDir, " jerkDir=", jerkDir, " entryDir=", entryDir,
+         jerkGateOK = (jerkDir == -1); // Test B: only trade when Jerk confirms the sell side
+         Print("ZEUS-FILTER[JERK] bar=", TimeToStr(Time[1], TIME_DATE|TIME_MINUTES),
+               " entryDir=", entryDir, " jerkDir=", jerkDir, " jerkGateOK=", jerkGateOK,
                " jerk=", (jerk==EMPTY_VALUE?"EMPTY":DoubleToStr(jerk,4)));
       }
-      else
-         entryDir = rcDir;
 
       bool dirOK   = (entryDir != 0);
       bool brickOK = (brickDir == entryDir);
 
-      double cciEntry = UseCCIFilter ? GetCCI_Value(1) : 0.0;
-      bool   cciOK     = UseCCIFilter ? CCI_AllowsDirection(entryDir, cciEntry) : true;
-      if(UseCCIFilter)
-         Print("ZEUS-FILTER[CCI] bar=", TimeToStr(Time[1], TIME_DATE|TIME_MINUTES),
-               " entryDir=", entryDir, " cci=", DoubleToStr(cciEntry,2), " cciOK=", cciOK);
-
-      bool rc96OK = UseRC96Filter ? RC96_AgreesWithDirection(entryDir) : true;
-      if(UseRC96Filter)
-         Print("ZEUS-FILTER[RC96] bar=", TimeToStr(Time[1], TIME_DATE|TIME_MINUTES),
-               " entryDir=", entryDir, " rc96Period=", RC_SecondaryPeriod, " rc96OK=", rc96OK);
-
-      if(dirOK && brickOK && cciOK && rc96OK)
+      if(dirOK && brickOK && jerkGateOK)
       {
          if(UseZeusAI)
          {
