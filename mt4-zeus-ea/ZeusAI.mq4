@@ -148,11 +148,11 @@ int      aiEquityCount = 0;
 string   AI_EquityFile = "";      // built in OnInit(), same reason
 
 input double TotalRiskPercent      = 3.0;   // Total risk % per signal
-input int    StopLossPoints        = 600;   // SL in points (600 = 60 pips on 3-digit)
-input int    TP1                   = 600;   // T1 TP in points
-input int    TP2                   = 1200;  // T2 TP in points
-input int    TP3                   = 1800;  // T3 TP in points
-input int    TP4                   = 0;     // T4 TP (0 = no TP, runner)
+input int    StopLossPoints        = 800;   // SL in points (800 = 80 pips = 4 bricks on a 3-digit broker) -- widened from 3 bricks to 4, per the backtested 4-brick SL/TP improvement (rc96_brick_4bricksl_3yr_test.py / jerk_gate_only_4bricksl_3yr_test.py)
+input int    TP1                   = 800;   // T1 TP in points (4 bricks, same 1x-of-SL ratio)
+input int    TP2                   = 1600;  // T2 TP in points (8 bricks, same 2x-of-SL ratio)
+input int    TP3                   = 2400;  // T3 TP in points (12 bricks, same 3x-of-SL ratio)
+input int    TP4                   = 0;     // T4 TP (0 = no TP, runner) -- unchanged, still uncapped
 input int    BrickSizePoints       = 200;   // 20-pip bricks on a 3-digit broker = 200 points. TP triggers on BRICK COUNT (tpPoints/BrickSizePoints FAVORABLE bricks closed since entry -- only bricks printing in the trade's own direction count, a pullback brick against the position does not), not price. SL (pre-breakeven) triggers the same way on ADVERSE bricks, but WEIGHTED: see SLBricksFromPoints() -- the first adverse brick is always a Renko reversal brick (2x the normal brick distance), so fewer adverse bricks are needed than the naive tpPoints/BrickSizePoints count.
 input bool   Trade1Enabled         = true;
 input bool   Trade2Enabled         = true;
