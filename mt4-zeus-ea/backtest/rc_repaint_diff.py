@@ -36,6 +36,11 @@ SNAPSHOT_FILES: list[str] = [
     "rc_repaint_snapshot_20261202_043745.csv",
     "rc_repaint_snapshot_20261203_061754.csv",
     "rc_repaint_snapshot_20261207_213602.csv",
+    "rc_repaint_snapshot_20261208_195037.csv",
+    "rc_repaint_snapshot_20261209_003438.csv",
+    "rc_repaint_snapshot_20261210_142750.csv",
+    "rc_repaint_snapshot_20261210_171530.csv",
+    "rc_repaint_snapshot_20261210_183914.csv",
 ]
 
 RC_EMPTY_SENTINEL = 2147483647.0
