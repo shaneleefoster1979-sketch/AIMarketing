@@ -97,15 +97,17 @@ def run_rc6_rc96_jerk_inverted_backtest(df: pd.DataFrame, starting_balance: floa
                 equity_curve.append((ts, equity))
                 slots[idx] = None
 
-        # 4. Exit -- RC(6), RC(96), Jerk(inverted), and brick ALL agree on the reversal.
+        # 4. Exit -- RC(6) AND Jerk(inverted) agree on the reversal, brick
+        # confirms. RC(96) dropped from the exit condition per request
+        # (still required on entry, below).
         if any(leg is not None for leg in slots):
             for idx, leg in enumerate(slots):
                 if leg is None:
                     continue
                 rev_dir = -leg["direction"]
-                if rc6 != rev_dir or rc96 != rev_dir or jerk != rev_dir or brick_dir != rev_dir:
+                if rc6 != rev_dir or jerk != rev_dir or brick_dir != rev_dir:
                     continue
-                pnl, record = zb._close_leg(leg, close, ts, "rc6_rc96_jerk_inv_exit", spread_pips)
+                pnl, record = zb._close_leg(leg, close, ts, "rc6_jerk_inv_exit", spread_pips)
                 equity += pnl
                 trade_log.append(record)
                 equity_curve.append((ts, equity))
