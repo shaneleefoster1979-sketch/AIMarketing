@@ -25,6 +25,11 @@ RAW_DIR = Path(__file__).parent / "data" / "raw"
 RC_DUMP_FILE = RAW_DIR / "rc_history_multiperiod_p6.csv"
 JERK_MULTI_PERIOD_FILE = RAW_DIR / "jerk_history_multiperiod.csv"
 
+SL_BRICKS = 4
+TP_BRICKS = [4, 8, 12, None]
+SL_PIPS = SL_BRICKS * BRICK_SIZE_PIPS
+TP_PIPS = [b * BRICK_SIZE_PIPS if b is not None else None for b in TP_BRICKS]
+
 
 def run_rc6_rc96_jerk_normal_backtest(df: pd.DataFrame, starting_balance: float, spread_pips: float = 1.0) -> dict:
     equity = starting_balance
@@ -102,9 +107,9 @@ def run_rc6_rc96_jerk_normal_backtest(df: pd.DataFrame, starting_balance: float,
         # 5. Entry -- RC(6) AND RC(96) AND Jerk(normal) must ALL agree, brick confirms.
         if all(leg is None for leg in slots) and rc6 != 0 and rc6 == rc96 and rc6 == jerk and brick_dir == rc6:
             entry_dir = rc6
-            for idx, (weight, tp_pips) in enumerate(zip(zb.ZEUS_WEIGHTS, zb.ZEUS_TP_PIPS)):
+            for idx, (weight, tp_pips) in enumerate(zip(zb.ZEUS_WEIGHTS, TP_PIPS)):
                 lots = zb.get_lot_size(equity, weight, close)
-                stop = close - entry_dir * zb.ZEUS_STOP_LOSS_PIPS * zb.PIP_SIZE_USDJPY
+                stop = close - entry_dir * SL_PIPS * zb.PIP_SIZE_USDJPY
                 target = (close + entry_dir * tp_pips * zb.PIP_SIZE_USDJPY) if tp_pips is not None else None
                 slots[idx] = {
                     "label": f"T{idx + 1}", "direction": entry_dir, "entry_price": close,
