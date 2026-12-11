@@ -32,6 +32,7 @@ import zeus_backtest as zb
 
 RAW_DIR = Path(__file__).parent / "data" / "raw"
 MULTI_PERIOD_FILE = RAW_DIR / "rc_history_multiperiod.csv"
+RC6_DUMP_FILE = RAW_DIR / "rc_history_multiperiod_p6.csv"
 JERK_MULTI_PERIOD_FILE = RAW_DIR / "jerk_history_multiperiod.csv"
 
 
@@ -152,7 +153,10 @@ def run_for_period(rc_period: int):
     right = jerk5.sort_values("timestamp", kind="stable").reset_index(drop=True)
     renko = pd.merge_asof(left, right, on="timestamp", direction="backward")
 
-    dump = load_multiperiod_dump(MULTI_PERIOD_FILE)
+    # Period 6 only exists in the newer dump (rc_history_multiperiod_p6.csv);
+    # every other period uses the original rc_history_multiperiod.csv.
+    rc_dump_file = RC6_DUMP_FILE if rc_period == 6 else MULTI_PERIOD_FILE
+    dump = load_multiperiod_dump(rc_dump_file)
     renko = align_rc_period(renko.sort_values("timestamp", kind="stable").reset_index(drop=True), dump, rc_period)
 
     usable = renko.dropna(subset=["rc_value", "jerk_value"]).sort_values("timestamp", kind="stable").reset_index(drop=True)
@@ -180,5 +184,5 @@ def run_for_period(rc_period: int):
 
 
 if __name__ == "__main__":
-    for period in [96]:  # period 6 needs a fresh MT4 dump first, not in rc_history_multiperiod.csv
+    for period in [6, 96]:
         run_for_period(period)
