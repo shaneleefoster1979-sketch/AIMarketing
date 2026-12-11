@@ -72,3 +72,15 @@ def rsi_allows_direction(direction: int, rsi_value) -> bool:
     if direction == -1:
         return rsi_value > 50
     return False
+
+
+def rsi_allows_direction_inverted(direction: int, rsi_value) -> bool:
+    """Inverted gate, per follow-up request: RSI > 50 permits a BUY,
+    RSI < 50 permits a SELL -- the mirror of rsi_allows_direction()."""
+    if pd.isna(rsi_value):
+        return False
+    if direction == 1:
+        return rsi_value > 50
+    if direction == -1:
+        return rsi_value < 50
+    return False
