@@ -93,10 +93,11 @@ void LogTrades()
 // |   VIRTUAL SL/TP + PERSISTENT STATE (survives MT4 restart)        |
 // |                                                                  |
 // |   RC(6) + RC(96) + Jerk triple-agreement rule: RC(6) AND Jerk     |
-// |   (normal/momentum sign: Jerk>0=buy, Jerk<0=sell) must agree to   |
-// |   set entry direction, confirmed by brick direction, on candle   |
-// |   close -- then RC(96) (RC_SecondaryPeriod) must ALSO agree with |
-// |   that same direction before entry is permitted (UseRC96Filter). |
+// |   (inverted/mean-reversion sign: Jerk<0=buy, Jerk>0=sell) must    |
+// |   agree to set entry direction, confirmed by brick direction, on |
+// |   candle close -- then RC(96) (RC_SecondaryPeriod) must ALSO     |
+// |   agree with that same direction before entry is permitted       |
+// |   (UseRC96Filter).                                                |
 // |   No CCI. RC(8) stays out entirely (confirmed repainting on the  |
 // |   live chart) -- RC(6) and RC(96) are the only two RC periods    |
 // |   used anywhere in this file now.                                |
@@ -159,7 +160,7 @@ input bool   Trade2Enabled         = true;
 input bool   Trade3Enabled         = true;
 input bool   Trade4Enabled         = true;
 input int    RC_Period             = 6;     // Range Cycle period -- the PRIMARY period, used for entry direction (dual-agreement with Jerk) AND the exit flip. RC(8) stays removed entirely (confirmed repainting on the live chart via RC_RepaintSnapshot.mq4).
-input bool   UseJerkFilter         = true;  // Require Jerk Indicator to AGREE with RC(RC_Period) (Jerk>0=buy side, Jerk<0=sell side -- normal/momentum sign, see Jerk_Dir()). Dual-agreement direction source (not a pure gate) -- both entry AND exit require RC(RC_Period) and Jerk to agree.
+input bool   UseJerkFilter         = true;  // Require Jerk Indicator to AGREE with RC(RC_Period) (Jerk<0=buy side, Jerk>0=sell side -- inverted/mean-reversion sign, see Jerk_Dir()). Dual-agreement direction source (not a pure gate) -- both entry AND exit require RC(RC_Period) and Jerk to agree.
 input string Jerk_IndicatorName    = "Jerk Indicator"; // exact name iCustom() loads by -- include a subfolder prefix (e.g. "Market\\Jerk Indicator") if it's not directly in MQL4/Indicators
 input int    Jerk_PolarityCriterion = 0;    // confirmed via Jerk_Probe.mq4: matches "Signal Polarity Criterion" = Jerk_Acceleration
 input int    Jerk_PriceData         = 1;    // confirmed via Jerk_Probe.mq4: matches "Select Price Data" = Bar_Close
@@ -582,7 +583,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-11 | RC(6)+RC(96)+Jerk triple-agreement, 4-brick SL/TP | AI temporarily OFF pending Jerk retrain ===");
+   Print("=== ZEUS AI BUILD 2026-12-13 | RC(6)+RC(96)+Jerk(inverted) triple-agreement, 4-brick SL/TP | AI temporarily OFF pending Jerk retrain ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -816,23 +817,22 @@ double GetJerk_Value(int shift)
 }
 
 // Jerk_Dir(): the ONE place that turns a raw GetJerk_Value() reading into a
-// +1/-1/0 direction, everywhere in this file. Jerk's sign convention here
-// matches RC's (momentum-style, not the original mean-reversion read):
-// Jerk > 0 confirms BUY, Jerk < 0 confirms SELL -- flipped from the
-// original "buy below 0 / sell above 0" rule after a backtest comparison
-// showed the momentum read winning clearly on both dev and the untouched
-// lockbox set (84.0% vs 69.5% dev win rate, 74.5% vs 71.9% lockbox, at
-// Jerk_LPD_Period=5). This function is where the mapping lives, so every
-// caller downstream keeps using the same "+1 = buy-confirmed,
-// -1 = sell-confirmed" contract RC and the old RMC both used, with no
-// sign logic duplicated elsewhere in the file.
+// +1/-1/0 direction, everywhere in this file. REVERTED per request back to
+// the original mean-reversion sign convention: Jerk < 0 confirms BUY,
+// Jerk > 0 confirms SELL -- the momentum read (Jerk>0=buy) had won the
+// backtest comparisons run throughout this project, but this flips it
+// back to the inverted/mean-reversion read for both entry AND exit. This
+// function is where the mapping lives, so every caller downstream (entry,
+// exit, and the manual-close Jerk-flip re-entry wait) keeps using the
+// same "+1 = buy-confirmed, -1 = sell-confirmed" contract with no sign
+// logic duplicated elsewhere in the file.
 // Pure sign-based by design (no minimum-magnitude floor) -- only the
 // +-Jerk_ClampMax safety bound applies, already done in GetJerk_Value().
 int Jerk_Dir(double jerk)
 {
    if(jerk == EMPTY_VALUE) return 0;
-   if(jerk >  0) return  1; // Jerk above zero -> buy side
-   if(jerk <  0) return -1; // Jerk below zero -> sell side
+   if(jerk <  0) return  1; // Jerk below zero -> buy side (inverted/mean-reversion read)
+   if(jerk >  0) return -1; // Jerk above zero -> sell side
    return 0;
 }
 
@@ -1767,9 +1767,10 @@ void OnTick()
    // --- RC EXIT ---
    // Close trades when RC(RC_Period) AND Jerk BOTH flip against the open
    // direction, gated by brick confirmation -- matches the backtested
-   // rc6_rc96_jerk_normal_3yr_test.py exit exactly: RC(6) + Jerk + brick,
-   // NO RC(96) involvement in the exit at all (RC96 is entry-only). The
-   // virtual SL remains the independent backstop for genuine reversals.
+   // rc6_rc96_jerk_inverted_3yr_test.py exit exactly (Jerk reverted to
+   // the inverted/mean-reversion sign): RC(6) + Jerk + brick, NO RC(96)
+   // involvement in the exit at all (RC96 is entry-only). The virtual SL
+   // remains the independent backstop for genuine reversals.
    if(CountTrades() > 0)
    {
       double rcExit      = GetRC_Value();
@@ -1884,8 +1885,8 @@ void OnTick()
    // --- ENTRY CHECK (RC6 + RC96 + Jerk triple-agreement) ---
    // RC(RC_Period) AND Jerk must BOTH agree to set entryDir -- a
    // dual-agreement direction source, not a pure gate. Jerk uses its
-   // normal/momentum sign via Jerk_Dir() (Jerk>0=buy, Jerk<0=sell),
-   // already correct, no inversion needed here. UseRC96Filter then
+   // inverted/mean-reversion sign via Jerk_Dir() (Jerk<0=buy, Jerk>0=sell).
+   // UseRC96Filter then
    // requires the SLOWER RC(RC_SecondaryPeriod) reading to ALSO agree
    // with that same direction before entry is permitted -- entry-only,
    // RC96 is never part of the exit. Still required either way: the

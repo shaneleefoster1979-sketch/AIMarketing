@@ -1,6 +1,6 @@
 // +------------------------------------------------------------------+
 // |   Zeus AI -- STRATEGY TESTER SIMULATION BUILD                    |
-// |   Current live strategy: RC(6)+RC(96)+Jerk(normal) triple-        |
+// |   Current live strategy: RC(6)+RC(96)+Jerk(inverted) triple-      |
 // |   agreement entry, RC(6)+Jerk exit, 4-brick SL/TP, 4-trade split. |
 // |                                                                  |
 // |   NOT FOR LIVE TRADING. This is a separate, simplified copy of   |
@@ -37,7 +37,7 @@
 
 // --- Entry / exit signal inputs (match the live EA's current settings) ---
 input int    RC_Period             = 6;     // Primary RC period -- entry dual-agreement with Jerk, AND the exit flip.
-input bool   UseJerkFilter         = true;  // Require Jerk to AGREE with RC(RC_Period) (Jerk>0=buy, Jerk<0=sell -- normal/momentum sign).
+input bool   UseJerkFilter         = true;  // Require Jerk to AGREE with RC(RC_Period) (Jerk<0=buy, Jerk>0=sell -- inverted/mean-reversion sign).
 input string Jerk_IndicatorName    = "Jerk Indicator";
 input int    Jerk_PolarityCriterion = 0;
 input int    Jerk_PriceData         = 1;
@@ -89,7 +89,7 @@ int OnInit()
       if(rcWarm != EMPTY_VALUE) break;
       Sleep(50);
    }
-   Print("=== ZEUS AI STRATEGY TESTER BUILD | RC(6)+RC(96)+Jerk(normal), tick-level SL/TP ===");
+   Print("=== ZEUS AI STRATEGY TESTER BUILD | RC(6)+RC(96)+Jerk(inverted), tick-level SL/TP ===");
    return(INIT_SUCCEEDED);
 }
 
@@ -169,8 +169,8 @@ double GetJerk_Value(int shift)
 int Jerk_Dir(double jerk)
 {
    if(jerk == EMPTY_VALUE) return 0;
-   if(jerk >  0) return  1;
-   if(jerk <  0) return -1;
+   if(jerk <  0) return  1; // Jerk below zero -> buy side (inverted/mean-reversion read)
+   if(jerk >  0) return -1; // Jerk above zero -> sell side
    return 0;
 }
 
@@ -499,8 +499,9 @@ void OnTick()
       }
    }
 
-   // --- ENTRY CHECK: RC(RC_Period) AND Jerk must BOTH agree (normal
-   // sign), then RC(RC_SecondaryPeriod) must also agree, brick-confirmed. ---
+   // --- ENTRY CHECK: RC(RC_Period) AND Jerk must BOTH agree (inverted/
+   // mean-reversion sign), then RC(RC_SecondaryPeriod) must also agree,
+   // brick-confirmed. ---
    if(AllowNewEntries && CountTrades() == 0)
    {
       double rcEntry   = GetRC_Value();
