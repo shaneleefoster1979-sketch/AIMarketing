@@ -106,10 +106,11 @@ void LogTrades()
 // |   virtual TP, or a CCI ARM/TRIGGER sequence against the open     |
 // |   direction. Reaching the OPPOSITE side of zero only ARMS the    |
 // |   exit (stays open); CCI then crossing back to the position's    |
-// |   OWN side, brick-confirmed, is what actually closes it. RC(96)  |
-// |   is entry-only -- it is NOT part of the exit. A position rides  |
-// |   out RC96/brick drift the whole way; only CCI's own round trip  |
-// |   (plus the final confirming brick) matters.                     |
+// |   OWN side, confirmed by a REVERSAL brick (printing AGAINST the  |
+// |   open direction), is what actually closes it. RC(96) is entry-  |
+// |   only -- it is NOT part of the exit. A position rides out       |
+// |   RC96/brick drift while merely armed; only CCI's own round trip |
+// |   plus the final reversal-brick confirmation matters.            |
 // |                                                                  |
 // |   SAME-DIRECTION RE-ENTRY BLOCK: once a batch closes via the CCI |
 // |   arm/trigger exit SPECIFICALLY, that direction is BLOCKED from  |
@@ -1785,12 +1786,17 @@ void OnTick()
    // A position does NOT close the first time CCI reaches the OPPOSITE
    // side of its own open direction -- that only ARMS it. It closes on
    // the SECOND crossing: CCI returning to the position's OWN side,
-   // brick-confirmed. Example (buy): entry requires CCI>0; while open,
-   // CCI crossing below 0 only arms the exit (stays open); CCI then
-   // crossing back above 0, brick-confirmed, is what actually closes
-   // it. RC(96) and brick drift in between are ignored -- only CCI's
-   // own round trip (plus the final confirming brick) matters. RC(96)
-   // is entry-only, never part of the exit.
+   // confirmed by a REVERSAL brick (brick printing AGAINST the open
+   // direction -- same reversal-brick convention every other exit in
+   // this project uses; a brick printing WITH the open direction never
+   // confirms a close). Example (buy): entry requires CCI>0; while
+   // open, CCI crossing below 0 only arms the exit (stays open); CCI
+   // then crossing back above 0, confirmed by a BEARISH brick, is what
+   // actually closes it -- a bullish brick on that same crossing does
+   // NOT close it. RC(96) and brick drift in between (while merely
+   // armed) are ignored -- only CCI's own round trip plus the final
+   // reversal-brick confirmation matters. RC(96) is entry-only, never
+   // part of the exit.
    if(CountTrades() > 0)
    {
       // All open legs share one direction (opened together) -- read it
@@ -1819,7 +1825,7 @@ void OnTick()
                Print("EA: CCI armed for exit -- crossed to the opposite side (cciDir=", cciDirNow, ")");
             }
          }
-         else if(cciDirNow == openDir && brickDir == openDir)
+         else if(cciDirNow == openDir && brickDir == -openDir)
          {
             closeNow = true;
          }
