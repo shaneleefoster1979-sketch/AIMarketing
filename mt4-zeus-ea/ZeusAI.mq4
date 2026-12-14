@@ -111,6 +111,14 @@ void LogTrades()
 // |   out RC96/brick drift the whole way; only CCI's own round trip  |
 // |   (plus the final confirming brick) matters.                     |
 // |                                                                  |
+// |   SAME-DIRECTION RE-ENTRY BLOCK: once a batch closes (SL, TP-     |
+// |   runner-exit, or the CCI arm/trigger exit), that direction is   |
+// |   BLOCKED from opening again until the OPPOSITE direction's full |
+// |   entry condition fires at least once -- otherwise the arm/      |
+// |   trigger exit's own closing condition can be identical to a     |
+// |   fresh entry signal in the same direction, causing an immediate |
+// |   close-then-reopen loop on the same bar.                        |
+// |                                                                  |
 // |   Money management:                                              |
 // |   3% total risk per signal split across 4 trades:               |
 // |   T1=20%  T2=25%  T3=25%  T4=30%                               |
@@ -204,6 +212,22 @@ bool T1_WasOpen         = false;
 // a restart mid-arm doesn't lose the state. Reset to false whenever flat.
 bool CCIArmedForExit    = false;
 
+// Same-direction re-entry block: once a batch closes (SL, TP-runner-exit,
+// or the CCI arm/trigger exit), that direction is BLOCKED from opening a
+// fresh batch again until the OPPOSITE direction's full entry condition
+// fires at least once (a genuine opposing signal, not just a round-trip
+// in the same trend) -- prevents the close-then-immediately-reopen-same-
+// direction chop the arm/trigger exit and the entry condition can
+// otherwise produce together (both become true on the same bar). 0 =
+// nothing blocked. Persisted so it survives a restart.
+int  BlockedDir         = 0;
+// Direction of whichever leg most recently actually closed -- captured
+// at the moment of each OrderClose() success in CheckVirtualSL()/
+// CheckVirtualTP()/the CCI exit, then copied into BlockedDir the next
+// time the EA notices it has gone flat. Not persisted itself -- only
+// BlockedDir (the result) needs to survive a restart.
+int  LastLegDirection   = 0;
+
 // knownTickets array tracks open trades for manual close detection
 
 // ReadyToTrade: true immediately on a fresh attach with no open trades --
@@ -273,6 +297,7 @@ string GV_BE(int ticket)  { return "EA_VBE_"  + IntegerToString(MagicNumber) + "
 string GV_BEF()           { return "EA_BEF_"  + IntegerToString(MagicNumber); }
 string GV_T1()            { return "EA_T1_"   + IntegerToString(MagicNumber); }
 string GV_ARM()           { return "EA_ARM_"  + IntegerToString(MagicNumber); }
+string GV_BLOCK()         { return "EA_BLOCK_" + IntegerToString(MagicNumber); }
 
 // +------------------------------------------------------------------+
 // STATE FILE PERSISTENCE
@@ -589,6 +614,8 @@ void RestoreStateFromGlobalVariables()
       T1_WasOpen = (GlobalVariableGet(GV_T1()) > 0);
    if(GlobalVariableCheck(GV_ARM()))
       CCIArmedForExit = (GlobalVariableGet(GV_ARM()) > 0);
+   if(GlobalVariableCheck(GV_BLOCK()))
+      BlockedDir = (int)GlobalVariableGet(GV_BLOCK());
 
    if(tradesFound)
       Print("EA: Restart detected with open trades - state restored.");
@@ -599,7 +626,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-14 | Entry=RC96+CCI+brick agreement+Jerk gate, Exit=CCI arm/trigger+brick, 4-brick SL/TP | AI temporarily OFF ===");
+   Print("=== ZEUS AI BUILD 2026-12-14 | Entry=RC96+CCI+brick agreement+Jerk gate+same-dir block, Exit=CCI arm/trigger+brick, 4-brick SL/TP | AI temporarily OFF ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -692,6 +719,7 @@ void OnDeinit(const int reason)
    GlobalVariableSet(GV_BEF(), BreakEvenTriggered ? 1.0 : 0.0);
    GlobalVariableSet(GV_T1(),  T1_WasOpen         ? 1.0 : 0.0);
    GlobalVariableSet(GV_ARM(), CCIArmedForExit     ? 1.0 : 0.0);
+   GlobalVariableSet(GV_BLOCK(), (double)BlockedDir);
 
    // Re-save all ticket SL/TP/BE values as a safety net
    // VirtualStore already saves these on open and update,
@@ -1328,9 +1356,11 @@ void CheckVirtualSL()
    {
       int ticket = qTickets[q];
       if(!OrderSelect(ticket, SELECT_BY_TICKET, MODE_TRADES)) continue;
-      double cp = (OrderType() == OP_BUY) ? Bid : Ask;
+      int    legDir = (OrderType() == OP_BUY) ? 1 : -1;
+      double cp     = (legDir == 1) ? Bid : Ask;
       if(OrderClose(ticket, OrderLots(), cp, Slippage))
       {
+         LastLegDirection = legDir;
          if(BreakEvenTriggered)
          {
             Print("EA: VSL hit (breakeven price) - closed ticket=", ticket,
@@ -1449,9 +1479,11 @@ void CheckVirtualTP()
    {
       int ticket = qTickets[q];
       if(!OrderSelect(ticket, SELECT_BY_TICKET, MODE_TRADES)) continue;
-      double cp = (OrderType() == OP_BUY) ? Bid : Ask;
+      int    legDir = (OrderType() == OP_BUY) ? 1 : -1;
+      double cp     = (legDir == 1) ? Bid : Ask;
       if(OrderClose(ticket, OrderLots(), cp, Slippage))
       {
+         LastLegDirection = legDir;
          if(!ChartHasSettled())
          {
             Print("EA: VTP hit (price fallback - chart not yet settled) - closed ticket=", ticket,
@@ -1733,6 +1765,11 @@ void OnTick()
       BreakEvenTriggered = false;
       T1_WasOpen         = false;
       CCIArmedForExit     = false;
+      if(LastLegDirection != 0)
+      {
+         BlockedDir = LastLegDirection;
+         GlobalVariableSet(GV_BLOCK(), (double)BlockedDir);
+      }
       GlobalVariableSet(GV_BEF(), 0.0);
       GlobalVariableSet(GV_T1(),  0.0);
       GlobalVariableSet(GV_ARM(), 0.0);
@@ -1823,7 +1860,8 @@ void OnTick()
          {
             Print("EA: CCI arm/trigger exit closed ticket=", t,
                   " openDir=", openDir, " cciDirNow=", cciDirNow, " brickDir=", brickDir);
-            CCIArmedForExit = false;
+            CCIArmedForExit  = false;
+            LastLegDirection = openDir;
             GlobalVariableSet(GV_ARM(), 0.0);
             VirtualRemove(t);
             RemoveKnownTicket(t);
@@ -1842,6 +1880,11 @@ void OnTick()
          BreakEvenTriggered = false;
          T1_WasOpen         = false;
          CCIArmedForExit     = false;
+         if(LastLegDirection != 0)
+         {
+            BlockedDir = LastLegDirection;
+            GlobalVariableSet(GV_BLOCK(), (double)BlockedDir);
+         }
          GlobalVariableSet(GV_BEF(), 0.0);
          GlobalVariableSet(GV_T1(),  0.0);
          GlobalVariableSet(GV_ARM(), 0.0);
@@ -1856,18 +1899,21 @@ void OnTick()
       int    dRc96D = UseRC96Filter ? RC96_Dir() : 0;
       int    dEntryDir = 0;
       if(dCCID != 0 && dCCID == dBr && (!UseRC96Filter || dCCID == dRc96D)) dEntryDir = dCCID;
-      bool   dJerkOK = UseJerkFilter ? Jerk_AgreesWithDirection(dEntryDir) : true;
+      bool   dJerkOK  = UseJerkFilter ? Jerk_AgreesWithDirection(dEntryDir) : true;
+      bool   dBlocked = (dEntryDir != 0 && dEntryDir == BlockedDir);
       Print("ZEUS-ENTRY-STATE bar=", TimeToStr(Time[1], TIME_DATE|TIME_MINUTES),
             " brickDir=", dBr,
             " cci=", DoubleToStr(dCCI,2), " cciDir=", dCCID,
             " rc96Dir=", dRc96D, " entryDir=", dEntryDir,
             " jerkOK=", dJerkOK,
+            " blockedDir=", BlockedDir, " blocked=", dBlocked,
             " cciArmedForExit=", CCIArmedForExit,
             " ready=", ReadyToTrade, " waitCycle=", WaitingForNewCycle,
             " trades=", CountTrades(), " allowNew=", AllowNewEntries);
    }
 
-   // --- ENTRY CHECK (RC96 + CCI + brick three-way agreement, Jerk gate) ---
+   // --- ENTRY CHECK (RC96 + CCI + brick three-way agreement, Jerk gate,
+   // same-direction re-entry block) ---
    // RC(RC_SecondaryPeriod), CCI (CCI>0=buy, CCI<0=sell), and the just-
    // closed brick must ALL agree on the same direction -- RC(6) has
    // been removed entirely, it is not part of this at all. UseRC96Filter
@@ -1876,7 +1922,13 @@ void OnTick()
    // Jerk_AgreesWithDirection()): Jerk>0=buy, Jerk<0=sell must agree
    // with the already-decided direction before entry is permitted. Both
    // RC96 and Jerk are entry-only -- the exit (CCI arm/trigger + brick)
-   // never calls either.
+   // never calls either. Finally, BlockedDir vetoes entryDir if it
+   // matches the direction of whichever batch most recently closed --
+   // that direction stays blocked until the OPPOSITE direction's entry
+   // condition fires at least once (see the "Clean up flags when flat"
+   // blocks that set BlockedDir, and OpenAll() which only updates
+   // BlockedDir implicitly -- entryDir itself becoming the new direction
+   // naturally becomes BlockedDir once THIS batch eventually closes).
    if(ReadyToTrade && !WaitingForNewCycle &&
       CountTrades() == 0 && AllowNewEntries)
    {
@@ -1889,14 +1941,16 @@ void OnTick()
       if(cciDir != 0 && cciDir == brickDir && (!UseRC96Filter || cciDir == rc96Dir))
          entryDir = cciDir;
 
-      bool jerkOK = UseJerkFilter ? Jerk_AgreesWithDirection(entryDir) : true;
+      bool jerkOK  = UseJerkFilter ? Jerk_AgreesWithDirection(entryDir) : true;
+      bool blocked = (entryDir != 0 && entryDir == BlockedDir);
 
       Print("ZEUS-FILTER[CCI] bar=", TimeToStr(Time[1], TIME_DATE|TIME_MINUTES),
             " cciDir=", cciDir, " brickDir=", brickDir, " rc96Dir=", rc96Dir,
             " entryDir=", entryDir, " jerkOK=", jerkOK,
+            " blockedDir=", BlockedDir, " blocked=", blocked,
             " cci=", DoubleToStr(cciEntry,2));
 
-      if(entryDir != 0 && jerkOK)
+      if(entryDir != 0 && jerkOK && !blocked)
       {
          if(UseZeusAI)
          {
