@@ -1230,9 +1230,18 @@ void OpenAll(int type, int slPoints, int &tpPoints[])
    T1_WasOpen         = true;
    BreakEvenTriggered = false;
    CCIArmedForExit     = false;
+   // Any direction successfully opening here already passed the
+   // BlockedDir veto in the entry check (it was either 0, or this is
+   // the opposing direction) -- that satisfies "until an opposing
+   // signal happens," so clear the block entirely rather than leaving
+   // it to linger until the NEXT CCI arm/trigger exit updates it. Without
+   // this, a direction blocked once stays blocked indefinitely through
+   // any number of unrelated SL/TP closes on the other side.
+   BlockedDir = 0;
    GlobalVariableSet(GV_T1(),  1.0);
    GlobalVariableSet(GV_BEF(), 0.0);
    GlobalVariableSet(GV_ARM(), 0.0);
+   GlobalVariableSet(GV_BLOCK(), 0.0);
 
    Print("EA: Opened ", (type == OP_BUY) ? "BUY" : "SELL",
          " x4 | Entry=", entry, " | CandleClose=", candleClose,
