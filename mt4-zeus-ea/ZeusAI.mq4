@@ -102,15 +102,20 @@ void LogTrades()
 // |   RC(6) anywhere in this file.                                    |
 // |                                                                  |
 // |   All SL, BE, and TP checks fire at candle close only.          |
-// |   Exit is governed by THREE things only: the virtual SL, the     |
-// |   virtual TP, or a CCI ARM/TRIGGER sequence against the open     |
-// |   direction. Reaching the OPPOSITE side of zero only ARMS the    |
-// |   exit (stays open); CCI then crossing back to the position's    |
-// |   OWN side, confirmed by a REVERSAL brick (printing AGAINST the  |
-// |   open direction), is what actually closes it. RC(96) is entry-  |
-// |   only -- it is NOT part of the exit. A position rides out       |
-// |   RC96/brick drift while merely armed; only CCI's own round trip |
-// |   plus the final reversal-brick confirmation matters.            |
+// |   Shared exit (all legs): the virtual SL, the virtual TP, or a   |
+// |   CCI ARM/TRIGGER sequence against the open direction. Reaching  |
+// |   the OPPOSITE side of zero only ARMS the exit (stays open); CCI |
+// |   then crossing back to the position's OWN side, confirmed by a  |
+// |   REVERSAL brick (printing AGAINST the open direction), is what  |
+// |   actually closes it. A position rides out RC96/brick drift      |
+// |   while merely armed; only CCI's own round trip plus the final   |
+// |   reversal-brick confirmation matters.                           |
+// |                                                                  |
+// |   T4 ONLY gets one more exit on top of the shared ones above:    |
+// |   RC(96) AND CCI BOTH currently against T4's own direction,      |
+// |   confirmed by a reversal brick -- a direct current-state check, |
+// |   no arming needed. T1-T3 never use this, only their own TP plus |
+// |   the shared exits above.                                        |
 // |                                                                  |
 // |   SAME-DIRECTION RE-ENTRY BLOCK: once a batch closes via the CCI |
 // |   arm/trigger exit SPECIFICALLY, that direction is BLOCKED from  |
@@ -625,7 +630,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-14 | Entry=RC96+CCI+brick agreement+Jerk gate+same-dir block, Exit=CCI arm/trigger+brick, 4-brick SL/TP | AI temporarily OFF ===");
+   Print("=== ZEUS AI BUILD 2026-12-14 | Entry=RC96+CCI+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI reversal, 4-brick SL/TP | AI temporarily OFF ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -1903,6 +1908,64 @@ void OnTick()
          GlobalVariableSet(GV_BEF(), 0.0);
          GlobalVariableSet(GV_T1(),  0.0);
          GlobalVariableSet(GV_ARM(), 0.0);
+      }
+   }
+
+   // --- T4 RC96+CCI REVERSAL EXIT ---
+   // The T4 runner leg specifically (no TP) gets ONE MORE exit beyond
+   // the shared virtual SL and the CCI arm/trigger exit above: close T4
+   // ALONE the instant RC(96) AND CCI are BOTH currently against T4's
+   // open direction, confirmed by a reversal brick -- a direct
+   // current-state check, not an arm/trigger sequence. Example (buy
+   // T4): closes when CCI<0 (sell side) AND RC(96) is maroon (bearish),
+   // confirmed by a bearish brick. Mirrored for a sell T4 (CCI>0, RC(96)
+   // blue, confirmed by a bullish brick). T1-T3 are never touched here
+   // -- they already have their own TP and share the virtual SL / CCI
+   // arm/trigger exit above.
+   if(CountTrades() > 0)
+   {
+      for(int ti = OrdersTotal() - 1; ti >= 0; ti--)
+      {
+         if(!OrderSelect(ti, SELECT_BY_POS, MODE_TRADES)) continue;
+         if(OrderMagicNumber() != MagicNumber || OrderSymbol() != Symbol()) continue;
+         if(OrderComment() != "T4") continue;
+
+         int t4Dir     = (OrderType() == OP_BUY) ? 1 : -1;
+         int rc96Dir4  = RC96_Dir();
+         int cciDir4   = CCI_Dir(GetCCI_Value(1));
+         int brickDir4 = ClosedBrickDir();
+
+         bool t4Flip = (rc96Dir4 == -t4Dir) && (cciDir4 == -t4Dir) && (brickDir4 == -t4Dir);
+         if(!t4Flip) break;
+
+         int    ticket4 = OrderTicket();
+         double cp4     = (t4Dir == 1) ? Bid : Ask;
+         if(OrderClose(ticket4, OrderLots(), cp4, Slippage))
+         {
+            Print("EA: T4 RC96+CCI reversal exit closed ticket=", ticket4,
+                  " t4Dir=", t4Dir, " rc96Dir=", rc96Dir4,
+                  " cciDir=", cciDir4, " brickDir=", brickDir4);
+            VirtualRemove(ticket4);
+            RemoveKnownTicket(ticket4);
+            if(CountTrades() == 0)
+            {
+               knownTicketCount    = 0;
+               ArrayResize(knownTickets, 0);
+               BreakEvenTriggered  = false;
+               T1_WasOpen          = false;
+               CCIArmedForExit     = false;
+               BlockedDir = t4Dir;
+               GlobalVariableSet(GV_BEF(), 0.0);
+               GlobalVariableSet(GV_T1(),  0.0);
+               GlobalVariableSet(GV_ARM(), 0.0);
+               GlobalVariableSet(GV_BLOCK(), (double)BlockedDir);
+            }
+         }
+         else
+         {
+            Print("EA: T4 RC96+CCI reversal exit FAILED ticket=", ticket4, " err=", GetLastError());
+         }
+         break; // only one T4 ticket should ever exist
       }
    }
 
