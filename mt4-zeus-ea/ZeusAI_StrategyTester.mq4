@@ -1,8 +1,11 @@
 // +------------------------------------------------------------------+
 // |   Zeus AI -- STRATEGY TESTER SIMULATION BUILD                    |
-// |   Current live strategy: Jerk(normal)+brick entry/exit, RC(96)   |
-// |   overall-trend gate + CCI gate (both entry-only), 4-brick       |
-// |   SL/TP, 4-trade split. RC(6) has been removed entirely.         |
+// |   Current live strategy: JERK REMOVED ENTIRELY. CCI+brick entry  |
+// |   rule (CCI<0=buy, CCI>0=sell), RC(96) overall-trend gate        |
+// |   (entry-only), 4-brick SL/TP, 4-trade split. RC(6) removed too. |
+// |   Exit is governed by exactly three things: virtual SL, virtual  |
+// |   TP, or a CCI zero-line crossover against the open direction    |
+// |   (brick-confirmed).                                              |
 // |                                                                  |
 // |   NOT FOR LIVE TRADING. This is a separate, simplified copy of   |
 // |   ZeusAI.mq4 built specifically to run in MT4 Strategy Tester    |
@@ -19,8 +22,8 @@
 // |   SL/TP model instead (the same model the Python backtests in    |
 // |   this project have used all along), checked every tick.         |
 // |                                                                  |
-// |   Entries and the discretionary Jerk reversal exit are UNCHANGED |
-// |   -- still evaluated once per closed brick, because Jerk/brick   |
+// |   Entries and the discretionary CCI-crossover exit are UNCHANGED |
+// |   -- still evaluated once per closed brick, because CCI/brick    |
 // |   direction are only meaningful once a brick has actually        |
 // |   finished forming. Only the SL/TP touch is now tick-level.      |
 // |                                                                  |
@@ -28,7 +31,7 @@
 // |   continuous Tester run: GlobalVariable/file state persistence   |
 // |   (restart recovery), the startup lockout, the Renko-reset       |
 // |   manual-unlock handshake, manual-close detection and the        |
-// |   Jerk-flip re-entry wait, the weekend-close gate, the trade      |
+// |   CCI-flip re-entry wait, the weekend-close gate, the trade      |
 // |   logger, and the (currently OFF) Zeus AI DQN sizing model.      |
 // |   If you need any of that back for a live-forward test, use      |
 // |   the real ZeusAI.mq4 instead.                                   |
@@ -36,16 +39,9 @@
 #property strict
 
 // --- Entry / exit signal inputs (match the live EA's current settings) ---
-input string Jerk_IndicatorName    = "Jerk Indicator";
-input int    Jerk_PolarityCriterion = 0;
-input int    Jerk_PriceData         = 1;
-input int    Jerk_LPD_Period        = 5;
-input int    Jerk_Buffer            = 5;
-input double Jerk_ClampMax          = 25.0;
-input bool   UseRC96Filter         = true;  // Entry-only overall-trend gate: RC(RC_SecondaryPeriod) must agree with the Jerk+brick direction. RC(6) has been removed entirely.
+input int    CCI_Period            = 14;    // CCI is the SOLE direction source for entry AND exit now: CCI<0=buy, CCI>0=sell. Uses MT4's native iCCI().
+input bool   UseRC96Filter         = true;  // Entry-only overall-trend gate: RC(RC_SecondaryPeriod) must agree with the CCI+brick direction. RC(6) has been removed entirely.
 input int    RC_SecondaryPeriod    = 96;
-input bool   UseCCIFilter          = true;  // Entry-only gate: blocks a BUY unless CCI < 0, blocks a SELL unless CCI > 0. Uses MT4's native iCCI().
-input int    CCI_Period            = 14;
 input bool   AllowNewEntries       = true;
 
 // --- SL / TP (now literal price-touch triggers, checked every tick) ---
@@ -82,14 +78,15 @@ bool     T1_WasOpen         = false;
 int OnInit()
 {
    // Short warmup retry so a Tester "every tick" run doesn't miss the
-   // very first bars if the RC/Jerk indicators need a moment to compute.
+   // very first bars if the RC indicator needs a moment to compute. CCI
+   // needs no such warmup -- iCCI() is a native MT4 built-in.
    for(int w = 0; w < 50; w++)
    {
       double rcWarm = iCustom(NULL, 0, "Range Cycle Indicator", 0, 0, RC_SecondaryPeriod, 1, 1);
       if(rcWarm != EMPTY_VALUE) break;
       Sleep(50);
    }
-   Print("=== ZEUS AI STRATEGY TESTER BUILD | Jerk(normal)+brick entry/exit, RC(96)+CCI entry gates, tick-level SL/TP ===");
+   Print("=== ZEUS AI STRATEGY TESTER BUILD | CCI+brick entry, RC(96) entry gate, exit = SL/TP/CCI-crossover(brick-confirmed), tick-level SL/TP ===");
    return(INIT_SUCCEEDED);
 }
 
@@ -140,12 +137,16 @@ double GetCCI_Value(int shift)
    return iCCI(NULL, 0, CCI_Period, PRICE_TYPICAL, shift);
 }
 
-bool CCI_AllowsDirection(int dir, double cci)
+// CCI_Dir(): CCI is now the SOLE direction source for entry AND exit --
+// CCI<0=buy, CCI>0=sell. Used both to set entryDir directly and to
+// detect a zero-line crossover (comparing this shift's dir against the
+// previous shift's) for the exit.
+int CCI_Dir(double cci)
 {
-   if(cci == EMPTY_VALUE) return false;
-   if(dir == 1)  return (cci < 0);
-   if(dir == -1) return (cci > 0);
-   return false;
+   if(cci == EMPTY_VALUE) return 0;
+   if(cci <  0) return  1; // CCI below zero -> buy side
+   if(cci >  0) return -1; // CCI above zero -> sell side
+   return 0;
 }
 
 int ClosedBrickDir()
@@ -154,23 +155,6 @@ int ClosedBrickDir()
    double c = Close[1];
    if(c > o) return  1;
    if(c < o) return -1;
-   return 0;
-}
-
-double GetJerk_Value(int shift)
-{
-   double raw = iCustom(NULL, 0, Jerk_IndicatorName,
-                         Jerk_PolarityCriterion, Jerk_PriceData, Jerk_LPD_Period,
-                         Jerk_Buffer, shift);
-   if(raw == EMPTY_VALUE) return EMPTY_VALUE;
-   return MathMax(-Jerk_ClampMax, MathMin(Jerk_ClampMax, raw));
-}
-
-int Jerk_Dir(double jerk)
-{
-   if(jerk == EMPTY_VALUE) return 0;
-   if(jerk >  0) return  1; // Jerk above zero -> buy side (normal/momentum sign)
-   if(jerk <  0) return -1; // Jerk below zero -> sell side
    return 0;
 }
 
@@ -431,7 +415,7 @@ void OnTick()
    if(!newBar) return;
 
    // --- Everything below here is still brick-close-gated, same as the
-   // live EA -- entries and the RC+Jerk reversal exit need a confirmed,
+   // live EA -- entries and the CCI crossover exit need a confirmed,
    // finished brick's direction, not a still-forming one. ---
 
    CheckBreakEven();
@@ -442,13 +426,17 @@ void OnTick()
       T1_WasOpen         = false;
    }
 
-   // --- JERK EXIT: Jerk flips against the open direction, brick-
-   // confirmed. RC(6) removed entirely; RC(96) is entry-only. ---
+   // --- CCI CROSSOVER EXIT: CCI's zero-line crosses against the open
+   // direction (the actual crossing event, this closed brick's CCI dir
+   // vs the PRIOR closed brick's), brick-confirmed. No Jerk, no RC
+   // involved in the exit at all now -- exit is governed by exactly
+   // three things: the virtual SL, the virtual TP, and this. ---
    if(CountTrades() > 0)
    {
-      double jerkExit   = GetJerk_Value(1);
-      int    jerkExitDir = Jerk_Dir(jerkExit);
-      int    brickDir    = ClosedBrickDir();
+      int cciDirNow  = CCI_Dir(GetCCI_Value(1));
+      int cciDirPrev = CCI_Dir(GetCCI_Value(2));
+      bool cciCrossed = (cciDirPrev != 0) && (cciDirNow != 0) && (cciDirNow != cciDirPrev);
+      int brickDir    = ClosedBrickDir();
 
       int qTickets[MAX_TRADES];
       int qCount = 0;
@@ -457,8 +445,9 @@ void OnTick()
          if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES)) continue;
          if(OrderMagicNumber() != MagicNumber || OrderSymbol() != Symbol()) continue;
 
-         bool flip = (OrderType()==OP_BUY  && jerkExitDir == -1) ||
-                     (OrderType()==OP_SELL && jerkExitDir ==  1);
+         bool flip = cciCrossed &&
+                     ((OrderType()==OP_BUY  && cciDirNow == -1) ||
+                      (OrderType()==OP_SELL && cciDirNow ==  1));
          if(!flip) continue;
          if(OrderType()==OP_BUY  && brickDir != -1) continue;
          if(OrderType()==OP_SELL && brickDir !=  1) continue;
@@ -482,12 +471,13 @@ void OnTick()
          double cp     = wasBuy ? Bid : Ask;
          if(OrderClose(t, OrderLots(), cp, Slippage))
          {
-            Print("EA: Jerk exit closed ticket=", t, " jerk=", DoubleToStr(jerkExit, 3));
+            Print("EA: CCI crossover exit closed ticket=", t,
+                  " cciDirNow=", cciDirNow, " cciDirPrev=", cciDirPrev);
             VirtualRemove(t);
          }
          else
          {
-            Print("EA: Jerk exit FAILED ticket=", t, " err=", GetLastError());
+            Print("EA: CCI crossover exit FAILED ticket=", t, " err=", GetLastError());
             break;
          }
       }
@@ -498,22 +488,20 @@ void OnTick()
       }
    }
 
-   // --- ENTRY CHECK: Jerk + brick (RC(6) removed entirely), then
-   // RC(RC_SecondaryPeriod) must also agree as an overall-trend gate,
-   // and CCI must also agree (CCI<0=buy, CCI>0=sell), brick-confirmed. ---
+   // --- ENTRY CHECK: CCI + brick (CCI is the sole direction source now --
+   // Jerk and RC(6) both removed entirely), then RC(RC_SecondaryPeriod)
+   // must also agree as an overall-trend gate, brick-confirmed. ---
    if(AllowNewEntries && CountTrades() == 0)
    {
-      double jerkEntry = GetJerk_Value(1);
-      int    entryDir  = Jerk_Dir(jerkEntry);
-      int    brickDir  = ClosedBrickDir();
+      double cciEntry = GetCCI_Value(1);
+      int    entryDir = CCI_Dir(cciEntry);
+      int    brickDir = ClosedBrickDir();
 
-      bool   rc96OK = UseRC96Filter ? RC96_AgreesWithDirection(entryDir) : true;
-      double cci    = UseCCIFilter ? GetCCI_Value(1) : 0.0;
-      bool   cciOK  = UseCCIFilter ? CCI_AllowsDirection(entryDir, cci) : true;
+      bool rc96OK = UseRC96Filter ? RC96_AgreesWithDirection(entryDir) : true;
       bool dirOK   = (entryDir != 0);
       bool brickOK = (brickDir == entryDir);
 
-      if(dirOK && brickOK && rc96OK && cciOK)
+      if(dirOK && brickOK && rc96OK)
       {
          int tpArrFixed[4];
          tpArrFixed[0] = TP1; tpArrFixed[1] = TP2; tpArrFixed[2] = TP3; tpArrFixed[3] = TP4;
