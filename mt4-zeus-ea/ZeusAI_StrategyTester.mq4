@@ -1,8 +1,8 @@
 // +------------------------------------------------------------------+
 // |   Zeus AI -- STRATEGY TESTER SIMULATION BUILD                    |
 // |   Current live strategy: Jerk(normal)+brick entry/exit, RC(96)   |
-// |   overall-trend gate (entry-only), 4-brick SL/TP, 4-trade split. |
-// |   RC(6) has been removed entirely.                               |
+// |   overall-trend gate + CCI gate (both entry-only), 4-brick       |
+// |   SL/TP, 4-trade split. RC(6) has been removed entirely.         |
 // |                                                                  |
 // |   NOT FOR LIVE TRADING. This is a separate, simplified copy of   |
 // |   ZeusAI.mq4 built specifically to run in MT4 Strategy Tester    |
@@ -44,6 +44,8 @@ input int    Jerk_Buffer            = 5;
 input double Jerk_ClampMax          = 25.0;
 input bool   UseRC96Filter         = true;  // Entry-only overall-trend gate: RC(RC_SecondaryPeriod) must agree with the Jerk+brick direction. RC(6) has been removed entirely.
 input int    RC_SecondaryPeriod    = 96;
+input bool   UseCCIFilter          = true;  // Entry-only gate: blocks a BUY unless CCI < 0, blocks a SELL unless CCI > 0. Uses MT4's native iCCI().
+input int    CCI_Period            = 14;
 input bool   AllowNewEntries       = true;
 
 // --- SL / TP (now literal price-touch triggers, checked every tick) ---
@@ -87,7 +89,7 @@ int OnInit()
       if(rcWarm != EMPTY_VALUE) break;
       Sleep(50);
    }
-   Print("=== ZEUS AI STRATEGY TESTER BUILD | Jerk(normal)+brick entry/exit, RC(96) overall-trend gate, tick-level SL/TP ===");
+   Print("=== ZEUS AI STRATEGY TESTER BUILD | Jerk(normal)+brick entry/exit, RC(96)+CCI entry gates, tick-level SL/TP ===");
    return(INIT_SUCCEEDED);
 }
 
@@ -131,6 +133,19 @@ bool RC96_AgreesWithDirection(int dir)
    double rc96 = GetRC_Value_ForPeriod(RC_SecondaryPeriod);
    int rc96Dir = (rc96 > 0) ? 1 : (rc96 < 0) ? -1 : 0;
    return (rc96Dir == dir);
+}
+
+double GetCCI_Value(int shift)
+{
+   return iCCI(NULL, 0, CCI_Period, PRICE_TYPICAL, shift);
+}
+
+bool CCI_AllowsDirection(int dir, double cci)
+{
+   if(cci == EMPTY_VALUE) return false;
+   if(dir == 1)  return (cci < 0);
+   if(dir == -1) return (cci > 0);
+   return false;
 }
 
 int ClosedBrickDir()
@@ -485,18 +500,20 @@ void OnTick()
 
    // --- ENTRY CHECK: Jerk + brick (RC(6) removed entirely), then
    // RC(RC_SecondaryPeriod) must also agree as an overall-trend gate,
-   // brick-confirmed. ---
+   // and CCI must also agree (CCI<0=buy, CCI>0=sell), brick-confirmed. ---
    if(AllowNewEntries && CountTrades() == 0)
    {
       double jerkEntry = GetJerk_Value(1);
       int    entryDir  = Jerk_Dir(jerkEntry);
       int    brickDir  = ClosedBrickDir();
 
-      bool rc96OK = UseRC96Filter ? RC96_AgreesWithDirection(entryDir) : true;
+      bool   rc96OK = UseRC96Filter ? RC96_AgreesWithDirection(entryDir) : true;
+      double cci    = UseCCIFilter ? GetCCI_Value(1) : 0.0;
+      bool   cciOK  = UseCCIFilter ? CCI_AllowsDirection(entryDir, cci) : true;
       bool dirOK   = (entryDir != 0);
       bool brickOK = (brickDir == entryDir);
 
-      if(dirOK && brickOK && rc96OK)
+      if(dirOK && brickOK && rc96OK && cciOK)
       {
          int tpArrFixed[4];
          tpArrFixed[0] = TP1; tpArrFixed[1] = TP2; tpArrFixed[2] = TP3; tpArrFixed[3] = TP4;

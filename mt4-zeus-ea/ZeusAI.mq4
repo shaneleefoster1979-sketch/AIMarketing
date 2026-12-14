@@ -100,8 +100,10 @@ void LogTrades()
 // |   and it is now purely an OVERALL TREND filter: it must agree    |
 // |   with the Jerk+brick entry direction before entry is permitted  |
 // |   (UseRC96Filter), but plays no role in setting direction itself |
-// |   and is still never part of the exit.                           |
-// |   No CCI, no RC(8), no RC(6) anywhere in this file now.          |
+// |   and is still never part of the exit. CCI is back in too (also  |
+// |   entry-only, also never part of the exit): CCI < 0 permits a    |
+// |   buy, CCI > 0 permits a sell (UseCCIFilter, native iCCI()).      |
+// |   No RC(8), no RC(6) anywhere in this file now.                  |
 // |                                                                  |
 // |   All SL, BE, and TP checks fire at candle close only.          |
 // |   Jerk exit signal fires every tick (direction change): Jerk     |
@@ -168,6 +170,8 @@ input int    Jerk_Buffer            = 5;    // confirmed buffer index -- the onl
 input double Jerk_ClampMax          = 25.0; // raw value is clamped to +-this before use, matching the indicator's own fixed scale
 input bool   UseRC96Filter         = true;  // Gate (not a direction source): require RC(RC_SecondaryPeriod) to AGREE with the Jerk+brick entry direction before entry is permitted -- the OVERALL TREND filter now that RC(6) has been removed. Entry-only -- NOT part of the exit.
 input int    RC_SecondaryPeriod    = 96;    // the only RC period left in this file -- used solely as the UseRC96Filter overall-trend confirmation
+input bool   UseCCIFilter          = true;  // Gate (not a direction source): blocks a BUY unless CCI < 0, blocks a SELL unless CCI > 0. Jerk+brick still set entryDir as before; this only permits/blocks it. Uses MT4's native built-in iCCI() -- same formula as MetaQuotes' stock CCI.mq4 (typical price, 0.015 constant), no custom indicator needed. Entry-only -- NOT part of the exit.
+input int    CCI_Period            = 14;    // standard CCI period
 input bool   AllowNewEntries       = true;  // Uncheck to pause entries after manual close
 input bool   BypassRenkoResetGate   = false; // TESTER ONLY: skip the Renko-reset unlock handshake (leave false for live)
 input int    RenkoResetTimeoutSeconds = 60; // Auto-unlock entries if Renko Reset script hasn't run within this many seconds
@@ -582,7 +586,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-14 | Jerk(normal)+brick entry/exit, RC(96) overall-trend gate only, 4-brick SL/TP | AI temporarily OFF pending Jerk retrain ===");
+   Print("=== ZEUS AI BUILD 2026-12-14 | Jerk(normal)+brick entry/exit, RC(96) + CCI entry gates, 4-brick SL/TP | AI temporarily OFF pending Jerk retrain ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -739,6 +743,26 @@ bool RC96_AgreesWithDirection(int dir)
    double rc96 = GetRC_Value_ForPeriod(RC_SecondaryPeriod);
    int rc96Dir = (rc96 > 0) ? 1 : (rc96 < 0) ? -1 : 0;
    return (rc96Dir == dir);
+}
+
+// GetCCI_Value(): native MT4 built-in CCI, typical price ((H+L+C)/3), same
+// formula as MetaQuotes' stock CCI.mq4 -- no custom indicator file needed.
+double GetCCI_Value(int shift)
+{
+   return iCCI(NULL, 0, CCI_Period, PRICE_TYPICAL, shift);
+}
+
+// CCI_AllowsDirection(): a GATE, not a direction source -- same contract as
+// RC96_AgreesWithDirection(). dir is the direction Jerk+brick already
+// decided on; this only vetoes it. Per request: CCI < 0 permits a BUY,
+// CCI > 0 permits a SELL. CCI == 0 permits neither. Entry-only -- the
+// exit never calls this.
+bool CCI_AllowsDirection(int dir, double cci)
+{
+   if(cci == EMPTY_VALUE) return false;
+   if(dir == 1)  return (cci < 0); // buy only permitted when CCI below zero
+   if(dir == -1) return (cci > 0); // sell only permitted when CCI above zero
+   return false;
 }
 
 // Direction of the just-closed brick (shift 1). Shift 0 on this chart is a
@@ -1800,25 +1824,30 @@ void OnTick()
       int    dJerkD = Jerk_Dir(dJerk);
       int    dEntryDir = dJerkD; // Jerk alone sets direction now; brick confirms below
       bool   dRc96OK = UseRC96Filter ? RC96_AgreesWithDirection(dEntryDir) : true;
+      double dCCI    = UseCCIFilter ? GetCCI_Value(1) : 0.0;
+      bool   dCCIOk  = UseCCIFilter ? CCI_AllowsDirection(dEntryDir, dCCI) : true;
       Print("ZEUS-ENTRY-STATE bar=", TimeToStr(Time[1], TIME_DATE|TIME_MINUTES),
             " brickDir=", dBr,
             " jerk=", (dJerk==EMPTY_VALUE?"EMPTY":DoubleToStr(dJerk,4)),
             " jerkDir=", dJerkD, " entryDir=", dEntryDir,
             " rc96OK=", dRc96OK,
+            " cci=", (UseCCIFilter?DoubleToStr(dCCI,2):"off"), " cciOK=", dCCIOk,
             " brickOK=", (dBr==dEntryDir),
             " ready=", ReadyToTrade, " waitCycle=", WaitingForNewCycle,
             " trades=", CountTrades(), " allowNew=", AllowNewEntries);
    }
 
-   // --- ENTRY CHECK (Jerk + brick, RC96 overall-trend gate) ---
+   // --- ENTRY CHECK (Jerk + brick, RC96 overall-trend gate, CCI gate) ---
    // Jerk ALONE sets entryDir now (normal/momentum sign via Jerk_Dir():
    // Jerk>0=buy, Jerk<0=sell) -- RC(6) has been removed entirely, it is
    // no longer part of entry direction at all. UseRC96Filter then
    // requires RC(RC_SecondaryPeriod) to agree with that direction before
    // entry is permitted -- entry-only, RC96 is never part of the exit.
-   // Still required either way: the just-closed brick must print IN the
-   // trade direction (bull brick for a buy, bear brick for a sell) -
-   // never enter against the active brick.
+   // UseCCIFilter additionally requires CCI < 0 for a buy, CCI > 0 for a
+   // sell -- also entry-only, also never part of the exit. Still required
+   // either way: the just-closed brick must print IN the trade direction
+   // (bull brick for a buy, bear brick for a sell) - never enter against
+   // the active brick.
    if(ReadyToTrade && !WaitingForNewCycle &&
       CountTrades() == 0 && AllowNewEntries)
    {
@@ -1827,16 +1856,19 @@ void OnTick()
       int    brickDir  = ClosedBrickDir();
 
       bool rc96OK = UseRC96Filter ? RC96_AgreesWithDirection(entryDir) : true;
+      double cci   = UseCCIFilter ? GetCCI_Value(1) : 0.0;
+      bool   cciOK = UseCCIFilter ? CCI_AllowsDirection(entryDir, cci) : true;
 
       Print("ZEUS-FILTER[JERK] bar=", TimeToStr(Time[1], TIME_DATE|TIME_MINUTES),
             " entryDir=", entryDir,
             " rc96OK=", rc96OK,
+            " cci=", (UseCCIFilter?DoubleToStr(cci,2):"off"), " cciOK=", cciOK,
             " jerk=", (jerkEntry==EMPTY_VALUE?"EMPTY":DoubleToStr(jerkEntry,4)));
 
       bool dirOK   = (entryDir != 0);
       bool brickOK = (brickDir == entryDir);
 
-      if(dirOK && brickOK && rc96OK)
+      if(dirOK && brickOK && rc96OK && cciOK)
       {
          if(UseZeusAI)
          {
