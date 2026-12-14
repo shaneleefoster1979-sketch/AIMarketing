@@ -1,11 +1,11 @@
 // +------------------------------------------------------------------+
 // |   Zeus AI -- STRATEGY TESTER SIMULATION BUILD                    |
-// |   Current live strategy: JERK REMOVED ENTIRELY. CCI+brick entry  |
-// |   rule (CCI<0=buy, CCI>0=sell), RC(96) overall-trend gate        |
-// |   (entry-only), 4-brick SL/TP, 4-trade split. RC(6) removed too. |
+// |   Current live strategy: JERK REMOVED ENTIRELY. Three-way         |
+// |   agreement rule: RC(96), CCI (CCI<0=buy, CCI>0=sell), and the   |
+// |   just-closed brick must ALL agree, for both entry AND the       |
+// |   reversal exit (the exact mirror of entry). RC(6) removed too.  |
 // |   Exit is governed by exactly three things: virtual SL, virtual  |
-// |   TP, or a CCI zero-line crossover against the open direction    |
-// |   (brick-confirmed).                                              |
+// |   TP, or this RC96+CCI+brick reversal.                           |
 // |                                                                  |
 // |   NOT FOR LIVE TRADING. This is a separate, simplified copy of   |
 // |   ZeusAI.mq4 built specifically to run in MT4 Strategy Tester    |
@@ -22,8 +22,8 @@
 // |   SL/TP model instead (the same model the Python backtests in    |
 // |   this project have used all along), checked every tick.         |
 // |                                                                  |
-// |   Entries and the discretionary CCI-crossover exit are UNCHANGED |
-// |   -- still evaluated once per closed brick, because CCI/brick    |
+// |   Entries and the discretionary reversal exit are UNCHANGED --   |
+// |   still evaluated once per closed brick, because RC96/CCI/brick  |
 // |   direction are only meaningful once a brick has actually        |
 // |   finished forming. Only the SL/TP touch is now tick-level.      |
 // |                                                                  |
@@ -86,7 +86,7 @@ int OnInit()
       if(rcWarm != EMPTY_VALUE) break;
       Sleep(50);
    }
-   Print("=== ZEUS AI STRATEGY TESTER BUILD | CCI+brick entry, RC(96) entry gate, exit = SL/TP/CCI-crossover(brick-confirmed), tick-level SL/TP ===");
+   Print("=== ZEUS AI STRATEGY TESTER BUILD | RC96+CCI+brick 3-way agreement entry/exit, tick-level SL/TP ===");
    return(INIT_SUCCEEDED);
 }
 
@@ -124,12 +124,13 @@ double GetRC_Value_ForPeriod(int period)
    return 0;
 }
 
-bool RC96_AgreesWithDirection(int dir)
+// RC96_Dir(): signed direction of RC(RC_SecondaryPeriod) -- a full equal
+// voter in the three-way agreement (RC96 + CCI + brick), used identically
+// by entry and the reversal exit.
+int RC96_Dir()
 {
-   if(dir == 0) return false;
    double rc96 = GetRC_Value_ForPeriod(RC_SecondaryPeriod);
-   int rc96Dir = (rc96 > 0) ? 1 : (rc96 < 0) ? -1 : 0;
-   return (rc96Dir == dir);
+   return (rc96 > 0) ? 1 : (rc96 < 0) ? -1 : 0;
 }
 
 double GetCCI_Value(int shift)
@@ -137,10 +138,8 @@ double GetCCI_Value(int shift)
    return iCCI(NULL, 0, CCI_Period, PRICE_TYPICAL, shift);
 }
 
-// CCI_Dir(): CCI is now the SOLE direction source for entry AND exit --
-// CCI<0=buy, CCI>0=sell. Used both to set entryDir directly and to
-// detect a zero-line crossover (comparing this shift's dir against the
-// previous shift's) for the exit.
+// CCI_Dir(): CCI<0=buy, CCI>0=sell -- the third equal voter alongside
+// RC96_Dir() and brick direction.
 int CCI_Dir(double cci)
 {
    if(cci == EMPTY_VALUE) return 0;
@@ -426,17 +425,18 @@ void OnTick()
       T1_WasOpen         = false;
    }
 
-   // --- CCI CROSSOVER EXIT: CCI's zero-line crosses against the open
-   // direction (the actual crossing event, this closed brick's CCI dir
-   // vs the PRIOR closed brick's), brick-confirmed. No Jerk, no RC
-   // involved in the exit at all now -- exit is governed by exactly
+   // --- RC96 + CCI + BRICK REVERSAL EXIT: all three agree on the
+   // OPPOSITE direction from the open position -- the exact mirror of
+   // the entry condition below. Fires on CURRENT agreement (not a one-
+   // off crossover event), so a position never gets stuck open just
+   // because CCI never re-crosses zero after RC96+brick have already
+   // flipped. No Jerk involved at all -- exit is governed by exactly
    // three things: the virtual SL, the virtual TP, and this. ---
    if(CountTrades() > 0)
    {
-      int cciDirNow  = CCI_Dir(GetCCI_Value(1));
-      int cciDirPrev = CCI_Dir(GetCCI_Value(2));
-      bool cciCrossed = (cciDirPrev != 0) && (cciDirNow != 0) && (cciDirNow != cciDirPrev);
-      int brickDir    = ClosedBrickDir();
+      int rc96Dir  = UseRC96Filter ? RC96_Dir() : 0;
+      int cciDir   = CCI_Dir(GetCCI_Value(1));
+      int brickDir = ClosedBrickDir();
 
       int qTickets[MAX_TRADES];
       int qCount = 0;
@@ -445,12 +445,10 @@ void OnTick()
          if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES)) continue;
          if(OrderMagicNumber() != MagicNumber || OrderSymbol() != Symbol()) continue;
 
-         bool flip = cciCrossed &&
-                     ((OrderType()==OP_BUY  && cciDirNow == -1) ||
-                      (OrderType()==OP_SELL && cciDirNow ==  1));
+         int revDir = (OrderType() == OP_BUY) ? -1 : 1;
+         bool flip = (cciDir == revDir) && (brickDir == revDir) &&
+                     (!UseRC96Filter || rc96Dir == revDir);
          if(!flip) continue;
-         if(OrderType()==OP_BUY  && brickDir != -1) continue;
-         if(OrderType()==OP_SELL && brickDir !=  1) continue;
 
          if(qCount < MAX_TRADES) qTickets[qCount++] = OrderTicket();
       }
@@ -471,13 +469,13 @@ void OnTick()
          double cp     = wasBuy ? Bid : Ask;
          if(OrderClose(t, OrderLots(), cp, Slippage))
          {
-            Print("EA: CCI crossover exit closed ticket=", t,
-                  " cciDirNow=", cciDirNow, " cciDirPrev=", cciDirPrev);
+            Print("EA: RC96+CCI+brick reversal exit closed ticket=", t,
+                  " rc96Dir=", rc96Dir, " cciDir=", cciDir, " brickDir=", brickDir);
             VirtualRemove(t);
          }
          else
          {
-            Print("EA: CCI crossover exit FAILED ticket=", t, " err=", GetLastError());
+            Print("EA: RC96+CCI+brick reversal exit FAILED ticket=", t, " err=", GetLastError());
             break;
          }
       }
@@ -488,20 +486,22 @@ void OnTick()
       }
    }
 
-   // --- ENTRY CHECK: CCI + brick (CCI is the sole direction source now --
-   // Jerk and RC(6) both removed entirely), then RC(RC_SecondaryPeriod)
-   // must also agree as an overall-trend gate, brick-confirmed. ---
+   // --- ENTRY CHECK: RC96 + CCI + brick three-way agreement (Jerk and
+   // RC(6) both removed entirely). UseRC96Filter=false drops RC96 out
+   // of the vote entirely. This exact check mirrored for the opposite
+   // direction is also what closes an open position (see exit above). ---
    if(AllowNewEntries && CountTrades() == 0)
    {
       double cciEntry = GetCCI_Value(1);
-      int    entryDir = CCI_Dir(cciEntry);
+      int    cciDir   = CCI_Dir(cciEntry);
       int    brickDir = ClosedBrickDir();
+      int    rc96Dir  = UseRC96Filter ? RC96_Dir() : 0;
 
-      bool rc96OK = UseRC96Filter ? RC96_AgreesWithDirection(entryDir) : true;
-      bool dirOK   = (entryDir != 0);
-      bool brickOK = (brickDir == entryDir);
+      int entryDir = 0;
+      if(cciDir != 0 && cciDir == brickDir && (!UseRC96Filter || cciDir == rc96Dir))
+         entryDir = cciDir;
 
-      if(dirOK && brickOK && rc96OK)
+      if(entryDir != 0)
       {
          int tpArrFixed[4];
          tpArrFixed[0] = TP1; tpArrFixed[1] = TP2; tpArrFixed[2] = TP3; tpArrFixed[3] = TP4;
