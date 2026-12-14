@@ -101,11 +101,13 @@ void LogTrades()
 // |                                                                  |
 // |   All SL, BE, and TP checks fire at candle close only.          |
 // |   Exit is governed by THREE things only: the virtual SL, the     |
-// |   virtual TP, or a CCI zero-line CROSSOVER against the open      |
-// |   direction (the actual crossing event, not just "currently on   |
-// |   the other side") confirmed by the just-closed brick. RC(96) is |
-// |   entry-only -- it is NOT part of the exit. A position rides out |
-// |   RC96/brick drift and only closes when CCI itself reverses.     |
+// |   virtual TP, or a CCI ARM/TRIGGER sequence against the open     |
+// |   direction. Reaching the OPPOSITE side of zero only ARMS the    |
+// |   exit (stays open); CCI then crossing back to the position's    |
+// |   OWN side, brick-confirmed, is what actually closes it. RC(96)  |
+// |   is entry-only -- it is NOT part of the exit. A position rides  |
+// |   out RC96/brick drift the whole way; only CCI's own round trip  |
+// |   (plus the final confirming brick) matters.                     |
 // |                                                                  |
 // |   Money management:                                              |
 // |   3% total risk per signal split across 4 trades:               |
@@ -185,6 +187,14 @@ input string LogFileName           = "MT4_TradeLog.json"; // Log file name
 datetime lastBarTime    = 0;
 bool BreakEvenTriggered = false;
 bool T1_WasOpen         = false;
+
+// CCI exit "arm/trigger" state: a position does NOT close the first time
+// CCI reaches the opposite side of its own open direction -- that only
+// ARMS it. It closes on the SECOND crossing, back to the position's own
+// side, brick-confirmed. Persisted like BreakEvenTriggered/T1_WasOpen so
+// a restart mid-arm doesn't lose the state. Reset to false whenever flat.
+bool CCIArmedForExit    = false;
+
 // knownTickets array tracks open trades for manual close detection
 
 // ReadyToTrade: true immediately on a fresh attach with no open trades --
@@ -253,6 +263,7 @@ string GV_TP(int ticket)  { return "EA_VTP_"  + IntegerToString(MagicNumber) + "
 string GV_BE(int ticket)  { return "EA_VBE_"  + IntegerToString(MagicNumber) + "_" + IntegerToString(ticket); }
 string GV_BEF()           { return "EA_BEF_"  + IntegerToString(MagicNumber); }
 string GV_T1()            { return "EA_T1_"   + IntegerToString(MagicNumber); }
+string GV_ARM()           { return "EA_ARM_"  + IntegerToString(MagicNumber); }
 
 // +------------------------------------------------------------------+
 // STATE FILE PERSISTENCE
@@ -567,6 +578,8 @@ void RestoreStateFromGlobalVariables()
       BreakEvenTriggered = (GlobalVariableGet(GV_BEF()) > 0);
    if(GlobalVariableCheck(GV_T1()))
       T1_WasOpen = (GlobalVariableGet(GV_T1()) > 0);
+   if(GlobalVariableCheck(GV_ARM()))
+      CCIArmedForExit = (GlobalVariableGet(GV_ARM()) > 0);
 
    if(tradesFound)
       Print("EA: Restart detected with open trades - state restored.");
@@ -577,7 +590,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-14 | Entry=RC96+CCI+brick agreement, Exit=CCI crossover+brick, 4-brick SL/TP | AI temporarily OFF, Jerk removed ===");
+   Print("=== ZEUS AI BUILD 2026-12-14 | Entry=RC96+CCI+brick agreement, Exit=CCI arm/trigger+brick, 4-brick SL/TP | AI temporarily OFF, Jerk removed ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -661,6 +674,7 @@ void OnDeinit(const int reason)
    // This ensures RestoreStateFromGlobalVariables() can recover everything
    GlobalVariableSet(GV_BEF(), BreakEvenTriggered ? 1.0 : 0.0);
    GlobalVariableSet(GV_T1(),  T1_WasOpen         ? 1.0 : 0.0);
+   GlobalVariableSet(GV_ARM(), CCIArmedForExit     ? 1.0 : 0.0);
 
    // Re-save all ticket SL/TP/BE values as a safety net
    // VirtualStore already saves these on open and update,
@@ -1138,8 +1152,10 @@ void OpenAll(int type, int slPoints, int &tpPoints[])
 
    T1_WasOpen         = true;
    BreakEvenTriggered = false;
+   CCIArmedForExit     = false;
    GlobalVariableSet(GV_T1(),  1.0);
    GlobalVariableSet(GV_BEF(), 0.0);
+   GlobalVariableSet(GV_ARM(), 0.0);
 
    Print("EA: Opened ", (type == OP_BUY) ? "BUY" : "SELL",
          " x4 | Entry=", entry, " | CandleClose=", candleClose,
@@ -1665,50 +1681,72 @@ void OnTick()
    {
       BreakEvenTriggered = false;
       T1_WasOpen         = false;
+      CCIArmedForExit     = false;
       GlobalVariableSet(GV_BEF(), 0.0);
       GlobalVariableSet(GV_T1(),  0.0);
+      GlobalVariableSet(GV_ARM(), 0.0);
    }
 
-   // --- CCI CROSSOVER + BRICK EXIT ---
-   // A position stays open as long as CCI stays on its own side of
-   // zero (even if RC96 or individual bricks drift against it) -- it
-   // only closes when CCI actually CROSSES the zero line to the
-   // opposite side (comparing this closed brick's CCI dir against the
-   // PRIOR closed brick's -- the real crossing event, not just "is
-   // currently on the other side"), AND the just-closed brick confirms
-   // that same reversal direction. RC(96) is entry-only, never part of
-   // the exit -- this is a two-factor check (CCI crossover + brick),
-   // not three.
+   // --- CCI ARM/TRIGGER + BRICK EXIT ---
+   // A position does NOT close the first time CCI reaches the OPPOSITE
+   // side of its own open direction -- that only ARMS it. It closes on
+   // the SECOND crossing: CCI returning to the position's OWN side,
+   // brick-confirmed. Example (buy): entry requires CCI<0; while open,
+   // CCI crossing above 0 only arms the exit (stays open); CCI then
+   // crossing back below 0, brick-confirmed, is what actually closes
+   // it. RC(96) and brick drift in between are ignored -- only CCI's
+   // own round trip (plus the final confirming brick) matters. RC(96)
+   // is entry-only, never part of the exit.
    if(CountTrades() > 0)
    {
-      int cciDirNow  = CCI_Dir(GetCCI_Value(1));
-      int cciDirPrev = CCI_Dir(GetCCI_Value(2));
-      bool cciCrossed = (cciDirPrev != 0) && (cciDirNow != 0) && (cciDirNow != cciDirPrev);
-      int brickDir = ClosedBrickDir();
+      // All open legs share one direction (opened together) -- read it
+      // from the first matching order found.
+      int openDir = 0;
+      for(int oi = 0; oi < OrdersTotal(); oi++)
+      {
+         if(!OrderSelect(oi, SELECT_BY_POS, MODE_TRADES)) continue;
+         if(OrderMagicNumber() != MagicNumber || OrderSymbol() != Symbol()) continue;
+         openDir = (OrderType() == OP_BUY) ? 1 : -1;
+         break;
+      }
 
-      // Collect every ticket that qualifies to close first, then close them
-      // FIFO-safe (oldest ticket first) -- the reversal condition (CCI
-      // crossover + brick) is the same for every open leg, so all of them
-      // typically qualify together, and closing out of ticket order gets
+      int cciDirNow = CCI_Dir(GetCCI_Value(1));
+      int brickDir  = ClosedBrickDir();
+      bool closeNow = false;
+
+      if(openDir != 0 && cciDirNow != 0)
+      {
+         if(!CCIArmedForExit)
+         {
+            if(cciDirNow == -openDir)
+            {
+               CCIArmedForExit = true;
+               GlobalVariableSet(GV_ARM(), 1.0);
+               Print("EA: CCI armed for exit -- crossed to the opposite side (cciDir=", cciDirNow, ")");
+            }
+         }
+         else if(cciDirNow == openDir && brickDir == openDir)
+         {
+            closeNow = true;
+         }
+      }
+
+      // Collect every ticket to close -- FIFO-safe (oldest ticket first).
+      // All open legs share the same openDir and close together on the
+      // same closeNow condition, so closing out of ticket order gets
       // rejected by FIFO-regulated brokers (err 150) exactly like the VSL/
       // TP checks did. Ticket age always matches target-tightness order
       // here (T1 opened first/tightest, T4 last/widest), so ticket-ascending
       // is always the correct close order for this strategy.
       int qTickets[10];
       int qCount = 0;
-      for(int i = OrdersTotal() - 1; i >= 0; i--)
+      if(closeNow)
       {
-         if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES)) continue;
-         if(OrderMagicNumber() != MagicNumber || OrderSymbol() != Symbol()) continue;
-
-         int revDir = (OrderType() == OP_BUY) ? -1 : 1;
-         bool flip = cciCrossed && (cciDirNow == revDir) && (brickDir == revDir);
-         if(!flip) continue;
-
-         if(qCount < 10)
+         for(int i = OrdersTotal() - 1; i >= 0; i--)
          {
-            qTickets[qCount] = OrderTicket();
-            qCount++;
+            if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES)) continue;
+            if(OrderMagicNumber() != MagicNumber || OrderSymbol() != Symbol()) continue;
+            if(qCount < 10) qTickets[qCount++] = OrderTicket();
          }
       }
 
@@ -1732,14 +1770,16 @@ void OnTick()
          double cp     = wasBuy ? Bid : Ask;
          if(OrderClose(t, OrderLots(), cp, Slippage))
          {
-            Print("EA: CCI crossover+brick exit closed ticket=", t,
-                  " cciDirNow=", cciDirNow, " cciDirPrev=", cciDirPrev, " brickDir=", brickDir);
+            Print("EA: CCI arm/trigger exit closed ticket=", t,
+                  " openDir=", openDir, " cciDirNow=", cciDirNow, " brickDir=", brickDir);
+            CCIArmedForExit = false;
+            GlobalVariableSet(GV_ARM(), 0.0);
             VirtualRemove(t);
             RemoveKnownTicket(t);
          }
          else
          {
-            Print("EA: CCI crossover+brick exit FAILED ticket=", t, " err=", GetLastError(),
+            Print("EA: CCI arm/trigger exit FAILED ticket=", t, " err=", GetLastError(),
                   " -- stopping this pass (FIFO: retries from oldest next tick)");
             break;
          }
@@ -1750,8 +1790,10 @@ void OnTick()
          ArrayResize(knownTickets, 0);
          BreakEvenTriggered = false;
          T1_WasOpen         = false;
+         CCIArmedForExit     = false;
          GlobalVariableSet(GV_BEF(), 0.0);
          GlobalVariableSet(GV_T1(),  0.0);
+         GlobalVariableSet(GV_ARM(), 0.0);
       }
    }
 
@@ -1767,6 +1809,7 @@ void OnTick()
             " brickDir=", dBr,
             " cci=", DoubleToStr(dCCI,2), " cciDir=", dCCID,
             " rc96Dir=", dRc96D, " entryDir=", dEntryDir,
+            " cciArmedForExit=", CCIArmedForExit,
             " ready=", ReadyToTrade, " waitCycle=", WaitingForNewCycle,
             " trades=", CountTrades(), " allowNew=", AllowNewEntries);
    }
@@ -1824,7 +1867,7 @@ void OnTick()
    }
 
    // NOTE: the old immediate "OPPOSITE SIGNAL / CloseAll" block was removed.
-   // Closing on a reversal is handled by the CCI CROSSOVER + BRICK EXIT
+   // Closing on a reversal is handled by the CCI ARM/TRIGGER + BRICK EXIT
    // block above. A second immediate closer here would bypass that check.
 
    // Log trades for desktop tracker
