@@ -93,7 +93,7 @@ void LogTrades()
 // |   VIRTUAL SL/TP + PERSISTENT STATE (survives MT4 restart)        |
 // |                                                                  |
 // |   Three-way agreement rule: RC(96) (RC_SecondaryPeriod), CCI       |
-// |   (native iCCI(): CCI < 0 = buy, CCI > 0 = sell), and the         |
+// |   (native iCCI(): CCI > 0 = buy, CCI < 0 = sell), and the         |
 // |   just-closed brick must ALL agree on the same direction before   |
 // |   entry is permitted (UseRC96Filter drops RC96 out of the vote    |
 // |   when off). Jerk is back in too, as an additional entry GATE     |
@@ -164,7 +164,7 @@ input bool   Trade1Enabled         = true;
 input bool   Trade2Enabled         = true;
 input bool   Trade3Enabled         = true;
 input bool   Trade4Enabled         = true;
-input int    CCI_Period            = 14;    // standard CCI period. CCI is now the SOLE direction source for both entry and exit: CCI < 0 = buy side, CCI > 0 = sell side. Uses MT4's native built-in iCCI() -- same formula as MetaQuotes' stock CCI.mq4 (typical price, 0.015 constant), no custom indicator needed.
+input int    CCI_Period            = 14;    // standard CCI period. CCI is now the SOLE direction source for both entry and exit: CCI > 0 = buy side, CCI < 0 = sell side. Uses MT4's native built-in iCCI() -- same formula as MetaQuotes' stock CCI.mq4 (typical price, 0.015 constant), no custom indicator needed.
 input bool   UseRC96Filter         = true;  // Gate (not a direction source): require RC(RC_SecondaryPeriod) to AGREE with the CCI+brick entry direction before entry is permitted -- the OVERALL TREND filter. Entry-only -- NOT part of the exit.
 input int    RC_SecondaryPeriod    = 96;    // the only RC period left in this file -- used solely as the UseRC96Filter overall-trend confirmation
 input bool   UseJerkFilter         = true;  // Gate (not a direction source): require Jerk to AGREE with the CCI+brick entry direction (Jerk>0=buy, Jerk<0=sell -- normal/momentum sign) before entry is permitted. Entry-only -- NOT part of the exit.
@@ -767,15 +767,15 @@ double GetCCI_Value(int shift)
 }
 
 // CCI_Dir(): the ONE place that turns a raw GetCCI_Value() reading into a
-// +1/-1/0 direction, everywhere in this file. Per request: CCI < 0 = buy
-// side, CCI > 0 = sell side. Used as the third voter alongside RC96_Dir()
+// +1/-1/0 direction, everywhere in this file. Per request: CCI > 0 = buy
+// side, CCI < 0 = sell side. Used as the third voter alongside RC96_Dir()
 // and brick direction for ENTRY, and alone (with brick) to detect a
 // zero-line CROSSOVER for the EXIT -- RC96 is not part of the exit.
 int CCI_Dir(double cci)
 {
    if(cci == EMPTY_VALUE) return 0;
-   if(cci <  0) return  1; // CCI below zero -> buy side
-   if(cci >  0) return -1; // CCI above zero -> sell side
+   if(cci >  0) return  1; // CCI above zero -> buy side
+   if(cci <  0) return -1; // CCI below zero -> sell side
    return 0;
 }
 
@@ -1742,9 +1742,9 @@ void OnTick()
    // A position does NOT close the first time CCI reaches the OPPOSITE
    // side of its own open direction -- that only ARMS it. It closes on
    // the SECOND crossing: CCI returning to the position's OWN side,
-   // brick-confirmed. Example (buy): entry requires CCI<0; while open,
-   // CCI crossing above 0 only arms the exit (stays open); CCI then
-   // crossing back below 0, brick-confirmed, is what actually closes
+   // brick-confirmed. Example (buy): entry requires CCI>0; while open,
+   // CCI crossing below 0 only arms the exit (stays open); CCI then
+   // crossing back above 0, brick-confirmed, is what actually closes
    // it. RC(96) and brick drift in between are ignored -- only CCI's
    // own round trip (plus the final confirming brick) matters. RC(96)
    // is entry-only, never part of the exit.
@@ -1868,7 +1868,7 @@ void OnTick()
    }
 
    // --- ENTRY CHECK (RC96 + CCI + brick three-way agreement, Jerk gate) ---
-   // RC(RC_SecondaryPeriod), CCI (CCI<0=buy, CCI>0=sell), and the just-
+   // RC(RC_SecondaryPeriod), CCI (CCI>0=buy, CCI<0=sell), and the just-
    // closed brick must ALL agree on the same direction -- RC(6) has
    // been removed entirely, it is not part of this at all. UseRC96Filter
    // =false drops RC96 out of the vote entirely (CCI+brick only). Jerk
