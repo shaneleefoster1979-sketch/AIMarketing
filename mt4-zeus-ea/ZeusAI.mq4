@@ -92,20 +92,21 @@ void LogTrades()
 // |   Zeus EA                                                         |
 // |   VIRTUAL SL/TP + PERSISTENT STATE (survives MT4 restart)        |
 // |                                                                  |
-// |   RC(6) + RC(96) + Jerk triple-agreement rule: RC(6) AND Jerk     |
-// |   (normal/momentum sign: Jerk>0=buy, Jerk<0=sell) must agree to  |
-// |   set entry direction, confirmed by brick direction, on          |
-// |   candle close -- then RC(96) (RC_SecondaryPeriod) must ALSO     |
-// |   agree with that same direction before entry is permitted       |
-// |   (UseRC96Filter).                                                |
-// |   No CCI. RC(8) stays out entirely (confirmed repainting on the  |
-// |   live chart) -- RC(6) and RC(96) are the only two RC periods    |
-// |   used anywhere in this file now.                                |
+// |   Jerk + brick entry rule: Jerk (normal/momentum sign: Jerk>0=buy, |
+// |   Jerk<0=sell) sets entry direction, confirmed by brick direction |
+// |   on candle close -- the fast RC(6) period has been REMOVED      |
+// |   entirely, it is no longer part of entry OR exit anywhere in    |
+// |   this file. RC(96) (RC_SecondaryPeriod) is the only RC left,    |
+// |   and it is now purely an OVERALL TREND filter: it must agree    |
+// |   with the Jerk+brick entry direction before entry is permitted  |
+// |   (UseRC96Filter), but plays no role in setting direction itself |
+// |   and is still never part of the exit.                           |
+// |   No CCI, no RC(8), no RC(6) anywhere in this file now.          |
 // |                                                                  |
 // |   All SL, BE, and TP checks fire at candle close only.          |
-// |   RC exit signal fires every tick (direction change): RC(6) AND  |
-// |   Jerk must agree on the reversal, brick-confirmed -- RC(96) is  |
-// |   NOT part of the exit, entry-only per the backtested design.    |
+// |   Jerk exit signal fires every tick (direction change): Jerk     |
+// |   flips against the open direction, brick-confirmed -- RC is not |
+// |   part of the exit at all now.                                   |
 // |                                                                  |
 // |   Money management:                                              |
 // |   3% total risk per signal split across 4 trades:               |
@@ -159,16 +160,14 @@ input bool   Trade1Enabled         = true;
 input bool   Trade2Enabled         = true;
 input bool   Trade3Enabled         = true;
 input bool   Trade4Enabled         = true;
-input int    RC_Period             = 6;     // Range Cycle period -- the PRIMARY period, used for entry direction (dual-agreement with Jerk) AND the exit flip. RC(8) stays removed entirely (confirmed repainting on the live chart via RC_RepaintSnapshot.mq4).
-input bool   UseJerkFilter         = true;  // Require Jerk Indicator to AGREE with RC(RC_Period) (Jerk>0=buy side, Jerk<0=sell side -- normal/momentum sign, see Jerk_Dir()). Dual-agreement direction source (not a pure gate) -- both entry AND exit require RC(RC_Period) and Jerk to agree.
 input string Jerk_IndicatorName    = "Jerk Indicator"; // exact name iCustom() loads by -- include a subfolder prefix (e.g. "Market\\Jerk Indicator") if it's not directly in MQL4/Indicators
 input int    Jerk_PolarityCriterion = 0;    // confirmed via Jerk_Probe.mq4: matches "Signal Polarity Criterion" = Jerk_Acceleration
 input int    Jerk_PriceData         = 1;    // confirmed via Jerk_Probe.mq4: matches "Select Price Data" = Bar_Close
 input int    Jerk_LPD_Period        = 5;    // must match the real Jerk Indicator's LPD Period input -- changed from 32 to 5 after the period sweep showed 5 as the clear best performer (dev 69.5% WR, lockbox 71.9% WR, lockbox WR higher than dev)
 input int    Jerk_Buffer            = 5;    // confirmed buffer index -- the only colored (DeepSkyBlue) line
 input double Jerk_ClampMax          = 25.0; // raw value is clamped to +-this before use, matching the indicator's own fixed scale
-input bool   UseRC96Filter         = true;  // Gate (not a direction source): require a SECOND, slower RC reading at RC_SecondaryPeriod to AGREE with the RC(RC_Period)+Jerk entry direction before entry is permitted. Entry-only -- NOT part of the exit (see rc6_rc96_jerk_normal_3yr_test.py).
-input int    RC_SecondaryPeriod    = 96;    // the slower RC period used for the UseRC96Filter confirmation
+input bool   UseRC96Filter         = true;  // Gate (not a direction source): require RC(RC_SecondaryPeriod) to AGREE with the Jerk+brick entry direction before entry is permitted -- the OVERALL TREND filter now that RC(6) has been removed. Entry-only -- NOT part of the exit.
+input int    RC_SecondaryPeriod    = 96;    // the only RC period left in this file -- used solely as the UseRC96Filter overall-trend confirmation
 input bool   AllowNewEntries       = true;  // Uncheck to pause entries after manual close
 input bool   BypassRenkoResetGate   = false; // TESTER ONLY: skip the Renko-reset unlock handshake (leave false for live)
 input int    RenkoResetTimeoutSeconds = 60; // Auto-unlock entries if Renko Reset script hasn't run within this many seconds
@@ -583,7 +582,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-13 | RC(6)+RC(96)+Jerk(normal) triple-agreement, 4-brick SL/TP | AI temporarily OFF pending Jerk retrain ===");
+   Print("=== ZEUS AI BUILD 2026-12-14 | Jerk(normal)+brick entry/exit, RC(96) overall-trend gate only, 4-brick SL/TP | AI temporarily OFF pending Jerk retrain ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -601,7 +600,7 @@ int OnInit()
    double rc = 0;
    for(int attempt = 0; attempt < 20; attempt++)
    {
-      rc = GetRC_Value();
+      rc = GetRC_Value_ForPeriod(RC_SecondaryPeriod);
       if(rc != 0 && rc != EMPTY_VALUE) break;
       Sleep(100);
    }
@@ -699,61 +698,20 @@ bool IsNewBar()
 }
 
 // +------------------------------------------------------------------+
-// RC indicator readers
-// Buffer 1 = Blue line (bullish cycle)
-// Buffer 2 = Maroon line (bearish cycle)
+// RC indicator reader -- RC(6) and its helpers (GetRC_Value(),
+// GetRC_BlueLine(), GetRC_MaroonLine(), GetRC_CrossoverSignal()) have
+// been REMOVED entirely. RC_SecondaryPeriod (RC(96)) below is now the
+// ONLY RC reading anywhere in this file, used purely as the
+// UseRC96Filter overall-trend gate -- never a direction source.
+// Buffer 1 = Blue line (bullish cycle), Buffer 2 = Maroon line (bearish).
 // +------------------------------------------------------------------+
-double GetRC_Value()
-{
-   // Direction is encoded by WHICH coloured line is active on the just-closed
-   // bar (shift 1), NOT by the raw value's sign or magnitude:
-   //   blue line active   = bullish  -> return a POSITIVE value
-   //   maroon line active = bearish  -> return a NEGATIVE value
-   // Magnitude is the active line's absolute value so magnitude-based callers
-   // keep working. Only ONE shift is read - the old version scanned shift 0 AND
-   // shift 1 and returned the largest-magnitude of all four reads, which could
-   // hand back the PREVIOUS bar's opposite direction (buys at bottoms / the
-   // impossible sell in an uptrend). That cross-bar, sign-of-value logic was
-   // the bug.
-   // Reads shift 1 -- the last FULLY CLOSED brick. Shift 0 on this chart is a
-   // live, still-forming brick (confirmed directly: its close keeps moving
-   // until the next brick opens), not a finished one -- there is no "atomic,
-   // complete-or-nonexistent" guarantee here. Reading shift 0 meant every
-   // decision (RC, RMC, brick colour, entry price) was made off a brick that
-   // hadn't finished forming yet, which is worse than being one brick behind.
-   // Same reasoning now applies to RMC, brick direction, and candleClose --
-   // all reverted back to shift 1 alongside this.
-   double blue   = GetRC_BlueLine(1);
-   double maroon = GetRC_MaroonLine(1);
-   bool   blueOn   = (blue   != EMPTY_VALUE && blue   != 0.0);
-   bool   maroonOn = (maroon != EMPTY_VALUE && maroon != 0.0);
-
-   if(blueOn && !maroonOn) return  MathAbs(blue);     // bullish
-   if(maroonOn && !blueOn) return -MathAbs(maroon);   // bearish
-   if(blueOn && maroonOn)
-   {
-      // Transition bar with both plotted: the larger-magnitude line is the
-      // one that just became the active signal.
-      if(MathAbs(blue) >= MathAbs(maroon)) return  MathAbs(blue);
-      return -MathAbs(maroon);
-   }
-   return 0;
-}
-
-double GetRC_BlueLine(int shift)
-{
-   return iCustom(NULL, 0, "Range Cycle Indicator", 0, 0, RC_Period, 1, shift);
-}
-
-double GetRC_MaroonLine(int shift)
-{
-   return iCustom(NULL, 0, "Range Cycle Indicator", 0, 0, RC_Period, 2, shift);
-}
-
-// Same reads/combination logic as GetRC_Value(), but for an ARBITRARY RC
-// period -- used by UseRC96Filter to read RC_SecondaryPeriod without
-// touching the primary RC_Period the rest of the file uses. Always shift 1
-// (last fully closed brick), same reasoning as GetRC_Value().
+// Reads an arbitrary RC period (always RC_SecondaryPeriod here). Direction
+// is encoded by WHICH coloured line is active on the just-closed bar
+// (shift 1), NOT by the raw value's sign or magnitude -- blue active =
+// bullish (positive), maroon active = bearish (negative). Always shift 1
+// (last fully closed brick) -- shift 0 on this chart is a live,
+// still-forming brick, confirmed directly to keep moving until the next
+// brick opens, so it is never read for a decision.
 double GetRC_Value_ForPeriod(int period)
 {
    double blue   = iCustom(NULL, 0, "Range Cycle Indicator", 0, 0, period, 1, 1);
@@ -772,8 +730,8 @@ double GetRC_Value_ForPeriod(int period)
 }
 
 // RC96_AgreesWithDirection(): a GATE, not a direction source. dir is the
-// direction RC(RC_Period)+Jerk already decided on; this only vetoes it if
-// the slower RC(RC_SecondaryPeriod) reading disagrees (or is itself
+// direction Jerk+brick already decided on; this only vetoes it if the
+// RC(RC_SecondaryPeriod) overall-trend reading disagrees (or is itself
 // neutral/undefined). Entry-only -- the exit never calls this.
 bool RC96_AgreesWithDirection(int dir)
 {
@@ -801,7 +759,7 @@ int ClosedBrickDir()
 }
 
 // GetJerk_Value(): reads the Jerk Indicator's confirmed signal buffer via
-// iCustom(), same iCustom-dependency pattern as GetRC_BlueLine/MaroonLine --
+// iCustom(), same iCustom-dependency pattern as GetRC_Value_ForPeriod() --
 // Jerk is a SEPARATE compiled (EX4-only, no source) program, so like RC it
 // gets the OnInit() warmup retry and is read at shift 1 (last fully closed
 // brick), never shift 0 (live/still-forming on this chart).
@@ -1032,9 +990,13 @@ bool AI_DecodeAction(int action, int &slPoints, int &tp0, int &tp1, int &tp2, in
 int AI_Decide()
 {
    // jerk_value feature is the raw (clamped) reading unconditionally --
-   // training never gated this on UseJerkFilter, only the entry GATE
-   // (already evaluated before AI_Decide() is ever called) depends on that.
-   double rc      = GetRC_Value();
+   // training never gated this, only the entry GATE (already evaluated
+   // before AI_Decide() is ever called) depends on filters. rc feature
+   // now reads RC(RC_SecondaryPeriod) -- the fast RC(6) this was
+   // originally trained against has been removed from the live strategy
+   // entirely; this slot is inert either way until retrained (UseZeusAI
+   // stays OFF).
+   double rc      = GetRC_Value_ForPeriod(RC_SecondaryPeriod);
    double jerkRaw = GetJerk_Value(1);
    double jerk    = (jerkRaw == EMPTY_VALUE) ? 0.0 : jerkRaw;
 
@@ -1065,31 +1027,6 @@ int AI_Decide()
          " pace=", DoubleToStr(pace,4), " logEq=", DoubleToStr(logEq,4),
          " -> action=", bestAction);
    return bestAction;
-}
-
-int GetRC_CrossoverSignal()
-{
-   // Read shift 0 (just closed) vs shift 1 (previous) to detect
-   // crossover on the exact brick it occurred
-   double blue1   = GetRC_BlueLine(0);
-   double maroon1 = GetRC_MaroonLine(0);
-   double blue2   = GetRC_BlueLine(1);
-   double maroon2 = GetRC_MaroonLine(1);
-
-   bool blueNow    = (blue1   != EMPTY_VALUE && blue1   != 0);
-   bool maroonNow  = (maroon1 != EMPTY_VALUE && maroon1 != 0);
-   bool bluePrev   = (blue2   != EMPTY_VALUE && blue2   != 0);
-   bool maroonPrev = (maroon2 != EMPTY_VALUE && maroon2 != 0);
-
-   if(blueNow && maroonNow && !bluePrev && maroonPrev)   return  1;
-   if(maroonNow && blueNow && !maroonPrev && bluePrev)   return -1;
-
-   if(blueNow && maroonNow)
-   {
-      if(MathAbs(blue1) > MathAbs(maroon1)) return  1;
-      if(MathAbs(maroon1) > MathAbs(blue1)) return -1;
-   }
-   return 0;
 }
 
 // +------------------------------------------------------------------+
@@ -1762,16 +1699,14 @@ void OnTick()
       GlobalVariableSet(GV_T1(),  0.0);
    }
 
-   // --- RC EXIT ---
-   // Close trades when RC(RC_Period) AND Jerk BOTH flip against the open
-   // direction, gated by brick confirmation -- matches the backtested
-   // rc6_rc96_jerk_normal_3yr_test.py exit exactly (Jerk back to the
-   // normal/momentum sign): RC(6) + Jerk + brick, NO RC(96) involvement
-   // in the exit at all (RC96 is entry-only). The virtual SL remains the
-   // independent backstop for genuine reversals.
+   // --- JERK EXIT ---
+   // Close trades when Jerk flips against the open direction, gated by
+   // brick confirmation -- RC(6) has been removed entirely, so this is
+   // now a Jerk+brick dual-check, not a triple-check. RC(96) stays
+   // entry-only (overall trend filter), never part of the exit. The
+   // virtual SL remains the independent backstop for genuine reversals.
    if(CountTrades() > 0)
    {
-      double rcExit      = GetRC_Value();
       double jerkExit     = GetJerk_Value(1);
       int    jerkExitDir  = Jerk_Dir(jerkExit);
 
@@ -1783,8 +1718,8 @@ void OnTick()
       int brickDir = ClosedBrickDir();
 
       // Collect every ticket that qualifies to close first, then close them
-      // FIFO-safe (oldest ticket first) -- the reversal condition (RC flip
-      // + brick + RMC) is the same for every open leg, so all of them
+      // FIFO-safe (oldest ticket first) -- the reversal condition (Jerk
+      // flip + brick) is the same for every open leg, so all of them
       // typically qualify together, and closing out of ticket order gets
       // rejected by FIFO-regulated brokers (err 150) exactly like the VSL/
       // TP checks did. Ticket age always matches target-tightness order
@@ -1797,14 +1732,14 @@ void OnTick()
          if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES)) continue;
          if(OrderMagicNumber() != MagicNumber || OrderSymbol() != Symbol()) continue;
 
-         bool flip = (OrderType()==OP_BUY  && rcExit < 0 && jerkExitDir == -1) ||
-                     (OrderType()==OP_SELL && rcExit > 0 && jerkExitDir ==  1);
+         bool flip = (OrderType()==OP_BUY  && jerkExitDir == -1) ||
+                     (OrderType()==OP_SELL && jerkExitDir ==  1);
          if(!flip) continue;
 
          // Reversal-brick gate: close a buy only on a bear brick, a sell
          // only on a bull brick (matches the entry brick-direction rule).
-         // RC(RC_Period) + Jerk + brick all required to agree on the
-         // reversal -- RC(96) is NOT part of the exit.
+         // Jerk + brick required to agree on the reversal -- no RC
+         // involved in the exit at all now.
          if(OrderType()==OP_BUY  && brickDir != -1) continue;
          if(OrderType()==OP_SELL && brickDir !=  1) continue;
 
@@ -1835,15 +1770,14 @@ void OnTick()
          double cp     = wasBuy ? Bid : Ask;
          if(OrderClose(t, OrderLots(), cp, Slippage))
          {
-            Print("EA: RC exit closed ticket=", t,
-                  " rc=", DoubleToStr(rcExit, 3),
+            Print("EA: Jerk exit closed ticket=", t,
                   " jerk=", (jerkExit==EMPTY_VALUE?"EMPTY":DoubleToStr(jerkExit,3)));
             VirtualRemove(t);
             RemoveKnownTicket(t);
          }
          else
          {
-            Print("EA: RC exit FAILED ticket=", t, " err=", GetLastError(),
+            Print("EA: Jerk exit FAILED ticket=", t, " err=", GetLastError(),
                   " -- stopping this pass (FIFO: retries from oldest next tick)");
             break;
          }
@@ -1861,17 +1795,13 @@ void OnTick()
 
    // --- ENTRY-STATE DIAGNOSTIC (fires every closed brick, before any gate) ---
    {
-      double dRc    = GetRC_Value();
-      int    dRcD   = (dRc > 0) ? 1 : (dRc < 0) ? -1 : 0;
       int    dBr    = ClosedBrickDir();
       double dJerk  = GetJerk_Value(1);
-      int    dJerkD = UseJerkFilter ? Jerk_Dir(dJerk) : dRcD;
-      int    dEntryDir = 0;
-      if(dRcD < 0 && dJerkD < 0) dEntryDir = -1;
-      else if(dRcD > 0 && dJerkD > 0) dEntryDir = 1;
+      int    dJerkD = Jerk_Dir(dJerk);
+      int    dEntryDir = dJerkD; // Jerk alone sets direction now; brick confirms below
       bool   dRc96OK = UseRC96Filter ? RC96_AgreesWithDirection(dEntryDir) : true;
       Print("ZEUS-ENTRY-STATE bar=", TimeToStr(Time[1], TIME_DATE|TIME_MINUTES),
-            " rcDir=", dRcD, " brickDir=", dBr,
+            " brickDir=", dBr,
             " jerk=", (dJerk==EMPTY_VALUE?"EMPTY":DoubleToStr(dJerk,4)),
             " jerkDir=", dJerkD, " entryDir=", dEntryDir,
             " rc96OK=", dRc96OK,
@@ -1880,33 +1810,26 @@ void OnTick()
             " trades=", CountTrades(), " allowNew=", AllowNewEntries);
    }
 
-   // --- ENTRY CHECK (RC6 + RC96 + Jerk triple-agreement) ---
-   // RC(RC_Period) AND Jerk must BOTH agree to set entryDir -- a
-   // dual-agreement direction source, not a pure gate. Jerk uses its
-   // normal/momentum sign via Jerk_Dir() (Jerk>0=buy, Jerk<0=sell).
-   // UseRC96Filter then
-   // requires the SLOWER RC(RC_SecondaryPeriod) reading to ALSO agree
-   // with that same direction before entry is permitted -- entry-only,
-   // RC96 is never part of the exit. Still required either way: the
-   // just-closed brick must print IN the trade direction (bull brick for
-   // a buy, bear brick for a sell) - never enter against the active brick.
+   // --- ENTRY CHECK (Jerk + brick, RC96 overall-trend gate) ---
+   // Jerk ALONE sets entryDir now (normal/momentum sign via Jerk_Dir():
+   // Jerk>0=buy, Jerk<0=sell) -- RC(6) has been removed entirely, it is
+   // no longer part of entry direction at all. UseRC96Filter then
+   // requires RC(RC_SecondaryPeriod) to agree with that direction before
+   // entry is permitted -- entry-only, RC96 is never part of the exit.
+   // Still required either way: the just-closed brick must print IN the
+   // trade direction (bull brick for a buy, bear brick for a sell) -
+   // never enter against the active brick.
    if(ReadyToTrade && !WaitingForNewCycle &&
       CountTrades() == 0 && AllowNewEntries)
    {
-      double rcEntry   = GetRC_Value();
-      int    rcDir     = (rcEntry > 0) ? 1 : (rcEntry < 0) ? -1 : 0;
       double jerkEntry = GetJerk_Value(1);
-      int    jerkDir   = UseJerkFilter ? Jerk_Dir(jerkEntry) : rcDir;
+      int    entryDir  = Jerk_Dir(jerkEntry);
       int    brickDir  = ClosedBrickDir();
-
-      int entryDir = 0;
-      if(rcDir < 0 && jerkDir < 0) entryDir = -1;
-      else if(rcDir > 0 && jerkDir > 0) entryDir = 1;
 
       bool rc96OK = UseRC96Filter ? RC96_AgreesWithDirection(entryDir) : true;
 
       Print("ZEUS-FILTER[JERK] bar=", TimeToStr(Time[1], TIME_DATE|TIME_MINUTES),
-            " rcDir=", rcDir, " jerkDir=", jerkDir, " entryDir=", entryDir,
+            " entryDir=", entryDir,
             " rc96OK=", rc96OK,
             " jerk=", (jerkEntry==EMPTY_VALUE?"EMPTY":DoubleToStr(jerkEntry,4)));
 
@@ -1940,8 +1863,8 @@ void OnTick()
    }
 
    // NOTE: the old immediate "OPPOSITE SIGNAL / CloseAll" block was removed.
-   // Closing on an RC reversal is handled by the RC(RC_Period)+Jerk+brick
-   // triple-check RC EXIT block above. A second immediate closer here
+   // Closing on a Jerk reversal is handled by the Jerk+brick dual-check
+   // JERK EXIT block above. A second immediate closer here
    // would bypass that triple-check.
 
    // Log trades for desktop tracker

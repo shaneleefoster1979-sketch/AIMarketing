@@ -1,7 +1,8 @@
 // +------------------------------------------------------------------+
 // |   Zeus AI -- STRATEGY TESTER SIMULATION BUILD                    |
-// |   Current live strategy: RC(6)+RC(96)+Jerk(normal) triple-        |
-// |   agreement entry, RC(6)+Jerk exit, 4-brick SL/TP, 4-trade split. |
+// |   Current live strategy: Jerk(normal)+brick entry/exit, RC(96)   |
+// |   overall-trend gate (entry-only), 4-brick SL/TP, 4-trade split. |
+// |   RC(6) has been removed entirely.                               |
 // |                                                                  |
 // |   NOT FOR LIVE TRADING. This is a separate, simplified copy of   |
 // |   ZeusAI.mq4 built specifically to run in MT4 Strategy Tester    |
@@ -18,11 +19,10 @@
 // |   SL/TP model instead (the same model the Python backtests in    |
 // |   this project have used all along), checked every tick.         |
 // |                                                                  |
-// |   Entries and the discretionary RC(6)+Jerk reversal exit are     |
-// |   UNCHANGED -- still evaluated once per closed brick, because    |
-// |   RC/Jerk/brick direction are only meaningful once a brick has   |
-// |   actually finished forming. Only the SL/TP touch is now         |
-// |   tick-level.                                                    |
+// |   Entries and the discretionary Jerk reversal exit are UNCHANGED |
+// |   -- still evaluated once per closed brick, because Jerk/brick   |
+// |   direction are only meaningful once a brick has actually        |
+// |   finished forming. Only the SL/TP touch is now tick-level.      |
 // |                                                                  |
 // |   Also stripped out, since none of it applies to a single        |
 // |   continuous Tester run: GlobalVariable/file state persistence   |
@@ -36,15 +36,13 @@
 #property strict
 
 // --- Entry / exit signal inputs (match the live EA's current settings) ---
-input int    RC_Period             = 6;     // Primary RC period -- entry dual-agreement with Jerk, AND the exit flip.
-input bool   UseJerkFilter         = true;  // Require Jerk to AGREE with RC(RC_Period) (Jerk>0=buy, Jerk<0=sell -- normal/momentum sign).
 input string Jerk_IndicatorName    = "Jerk Indicator";
 input int    Jerk_PolarityCriterion = 0;
 input int    Jerk_PriceData         = 1;
 input int    Jerk_LPD_Period        = 5;
 input int    Jerk_Buffer            = 5;
 input double Jerk_ClampMax          = 25.0;
-input bool   UseRC96Filter         = true;  // Entry-only gate: RC(RC_SecondaryPeriod) must also agree with the RC(RC_Period)+Jerk direction.
+input bool   UseRC96Filter         = true;  // Entry-only overall-trend gate: RC(RC_SecondaryPeriod) must agree with the Jerk+brick direction. RC(6) has been removed entirely.
 input int    RC_SecondaryPeriod    = 96;
 input bool   AllowNewEntries       = true;
 
@@ -85,11 +83,11 @@ int OnInit()
    // very first bars if the RC/Jerk indicators need a moment to compute.
    for(int w = 0; w < 50; w++)
    {
-      double rcWarm = iCustom(NULL, 0, "Range Cycle Indicator", 0, 0, RC_Period, 1, 1);
+      double rcWarm = iCustom(NULL, 0, "Range Cycle Indicator", 0, 0, RC_SecondaryPeriod, 1, 1);
       if(rcWarm != EMPTY_VALUE) break;
       Sleep(50);
    }
-   Print("=== ZEUS AI STRATEGY TESTER BUILD | RC(6)+RC(96)+Jerk(normal), tick-level SL/TP ===");
+   Print("=== ZEUS AI STRATEGY TESTER BUILD | Jerk(normal)+brick entry/exit, RC(96) overall-trend gate, tick-level SL/TP ===");
    return(INIT_SUCCEEDED);
 }
 
@@ -106,23 +104,10 @@ bool IsNewBar()
 }
 
 // +------------------------------------------------------------------+
-// RC / Jerk readers -- identical logic to ZeusAI.mq4
+// RC reader -- RC(6) removed entirely. RC_SecondaryPeriod (RC(96)) is
+// the only RC reading left, used purely as the UseRC96Filter overall-
+// trend gate below -- identical logic to ZeusAI.mq4.
 // +------------------------------------------------------------------+
-double GetRC_Value()
-{
-   double blue   = iCustom(NULL, 0, "Range Cycle Indicator", 0, 0, RC_Period, 1, 1);
-   double maroon = iCustom(NULL, 0, "Range Cycle Indicator", 0, 0, RC_Period, 2, 1);
-   bool   blueOn   = (blue   != EMPTY_VALUE && blue   != 0.0);
-   bool   maroonOn = (maroon != EMPTY_VALUE && maroon != 0.0);
-   if(blueOn && !maroonOn) return  MathAbs(blue);
-   if(maroonOn && !blueOn) return -MathAbs(maroon);
-   if(blueOn && maroonOn)
-   {
-      if(MathAbs(blue) >= MathAbs(maroon)) return  MathAbs(blue);
-      return -MathAbs(maroon);
-   }
-   return 0;
-}
 
 double GetRC_Value_ForPeriod(int period)
 {
@@ -442,11 +427,10 @@ void OnTick()
       T1_WasOpen         = false;
    }
 
-   // --- RC EXIT: RC(RC_Period) AND Jerk BOTH flip against the open
-   // direction, brick-confirmed. RC(96) is NOT part of the exit. ---
+   // --- JERK EXIT: Jerk flips against the open direction, brick-
+   // confirmed. RC(6) removed entirely; RC(96) is entry-only. ---
    if(CountTrades() > 0)
    {
-      double rcExit     = GetRC_Value();
       double jerkExit   = GetJerk_Value(1);
       int    jerkExitDir = Jerk_Dir(jerkExit);
       int    brickDir    = ClosedBrickDir();
@@ -458,8 +442,8 @@ void OnTick()
          if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES)) continue;
          if(OrderMagicNumber() != MagicNumber || OrderSymbol() != Symbol()) continue;
 
-         bool flip = (OrderType()==OP_BUY  && rcExit < 0 && jerkExitDir == -1) ||
-                     (OrderType()==OP_SELL && rcExit > 0 && jerkExitDir ==  1);
+         bool flip = (OrderType()==OP_BUY  && jerkExitDir == -1) ||
+                     (OrderType()==OP_SELL && jerkExitDir ==  1);
          if(!flip) continue;
          if(OrderType()==OP_BUY  && brickDir != -1) continue;
          if(OrderType()==OP_SELL && brickDir !=  1) continue;
@@ -483,12 +467,12 @@ void OnTick()
          double cp     = wasBuy ? Bid : Ask;
          if(OrderClose(t, OrderLots(), cp, Slippage))
          {
-            Print("EA: RC exit closed ticket=", t, " rc=", DoubleToStr(rcExit, 3));
+            Print("EA: Jerk exit closed ticket=", t, " jerk=", DoubleToStr(jerkExit, 3));
             VirtualRemove(t);
          }
          else
          {
-            Print("EA: RC exit FAILED ticket=", t, " err=", GetLastError());
+            Print("EA: Jerk exit FAILED ticket=", t, " err=", GetLastError());
             break;
          }
       }
@@ -499,20 +483,14 @@ void OnTick()
       }
    }
 
-   // --- ENTRY CHECK: RC(RC_Period) AND Jerk must BOTH agree (normal/
-   // momentum sign), then RC(RC_SecondaryPeriod) must also agree,
+   // --- ENTRY CHECK: Jerk + brick (RC(6) removed entirely), then
+   // RC(RC_SecondaryPeriod) must also agree as an overall-trend gate,
    // brick-confirmed. ---
    if(AllowNewEntries && CountTrades() == 0)
    {
-      double rcEntry   = GetRC_Value();
-      int    rcDir     = (rcEntry > 0) ? 1 : (rcEntry < 0) ? -1 : 0;
       double jerkEntry = GetJerk_Value(1);
-      int    jerkDir   = UseJerkFilter ? Jerk_Dir(jerkEntry) : rcDir;
+      int    entryDir  = Jerk_Dir(jerkEntry);
       int    brickDir  = ClosedBrickDir();
-
-      int entryDir = 0;
-      if(rcDir < 0 && jerkDir < 0) entryDir = -1;
-      else if(rcDir > 0 && jerkDir > 0) entryDir = 1;
 
       bool rc96OK = UseRC96Filter ? RC96_AgreesWithDirection(entryDir) : true;
       bool dirOK   = (entryDir != 0);
