@@ -111,13 +111,14 @@ void LogTrades()
 // |   out RC96/brick drift the whole way; only CCI's own round trip  |
 // |   (plus the final confirming brick) matters.                     |
 // |                                                                  |
-// |   SAME-DIRECTION RE-ENTRY BLOCK: once a batch closes (SL, TP-     |
-// |   runner-exit, or the CCI arm/trigger exit), that direction is   |
-// |   BLOCKED from opening again until the OPPOSITE direction's full |
-// |   entry condition fires at least once -- otherwise the arm/      |
-// |   trigger exit's own closing condition can be identical to a     |
-// |   fresh entry signal in the same direction, causing an immediate |
-// |   close-then-reopen loop on the same bar.                        |
+// |   SAME-DIRECTION RE-ENTRY BLOCK: once a batch closes via the CCI |
+// |   arm/trigger exit SPECIFICALLY, that direction is BLOCKED from  |
+// |   opening again until the OPPOSITE direction's full entry        |
+// |   condition fires at least once -- that exit's own closing       |
+// |   condition can otherwise be identical to a fresh entry signal   |
+// |   in the same direction, causing an immediate close-then-reopen  |
+// |   loop on the same bar. SL and TP closes are NOT affected -- they|
+// |   always allow an immediate same-direction re-entry.             |
 // |                                                                  |
 // |   Money management:                                              |
 // |   3% total risk per signal split across 4 trades:               |
@@ -212,21 +213,18 @@ bool T1_WasOpen         = false;
 // a restart mid-arm doesn't lose the state. Reset to false whenever flat.
 bool CCIArmedForExit    = false;
 
-// Same-direction re-entry block: once a batch closes (SL, TP-runner-exit,
-// or the CCI arm/trigger exit), that direction is BLOCKED from opening a
-// fresh batch again until the OPPOSITE direction's full entry condition
-// fires at least once (a genuine opposing signal, not just a round-trip
-// in the same trend) -- prevents the close-then-immediately-reopen-same-
-// direction chop the arm/trigger exit and the entry condition can
-// otherwise produce together (both become true on the same bar). 0 =
-// nothing blocked. Persisted so it survives a restart.
+// Same-direction re-entry block: once a batch closes via the CCI
+// arm/trigger exit specifically (NOT via SL or TP -- those allow an
+// immediate same-direction re-entry, per request), that direction is
+// BLOCKED from opening a fresh batch again until the OPPOSITE
+// direction's full entry condition fires at least once (a genuine
+// opposing signal, not just a round-trip in the same trend) --
+// prevents the close-then-immediately-reopen-same-direction chop the
+// arm/trigger exit and the entry condition can otherwise produce
+// together (both become true on the same bar). 0 = nothing blocked.
+// Set only inside the CCI ARM/TRIGGER + BRICK EXIT block. Persisted so
+// it survives a restart.
 int  BlockedDir         = 0;
-// Direction of whichever leg most recently actually closed -- captured
-// at the moment of each OrderClose() success in CheckVirtualSL()/
-// CheckVirtualTP()/the CCI exit, then copied into BlockedDir the next
-// time the EA notices it has gone flat. Not persisted itself -- only
-// BlockedDir (the result) needs to survive a restart.
-int  LastLegDirection   = 0;
 
 // knownTickets array tracks open trades for manual close detection
 
@@ -1356,11 +1354,9 @@ void CheckVirtualSL()
    {
       int ticket = qTickets[q];
       if(!OrderSelect(ticket, SELECT_BY_TICKET, MODE_TRADES)) continue;
-      int    legDir = (OrderType() == OP_BUY) ? 1 : -1;
-      double cp     = (legDir == 1) ? Bid : Ask;
+      double cp = (OrderType() == OP_BUY) ? Bid : Ask;
       if(OrderClose(ticket, OrderLots(), cp, Slippage))
       {
-         LastLegDirection = legDir;
          if(BreakEvenTriggered)
          {
             Print("EA: VSL hit (breakeven price) - closed ticket=", ticket,
@@ -1479,11 +1475,9 @@ void CheckVirtualTP()
    {
       int ticket = qTickets[q];
       if(!OrderSelect(ticket, SELECT_BY_TICKET, MODE_TRADES)) continue;
-      int    legDir = (OrderType() == OP_BUY) ? 1 : -1;
-      double cp     = (legDir == 1) ? Bid : Ask;
+      double cp = (OrderType() == OP_BUY) ? Bid : Ask;
       if(OrderClose(ticket, OrderLots(), cp, Slippage))
       {
-         LastLegDirection = legDir;
          if(!ChartHasSettled())
          {
             Print("EA: VTP hit (price fallback - chart not yet settled) - closed ticket=", ticket,
@@ -1760,16 +1754,19 @@ void OnTick()
    CheckBreakEven();
 
    // --- Clean up flags when flat ---
+   // NOTE: BlockedDir is deliberately NOT touched here -- this block runs
+   // on every new bar whenever flat, regardless of WHY (SL, TP-runner,
+   // or the CCI arm/trigger exit). Per request, same-direction re-entry
+   // should only be blocked after the CCI arm/trigger exit specifically
+   // (the only one with a close-then-reopen-same-direction risk) -- SL
+   // and TP closes should allow an immediate same-direction re-entry.
+   // BlockedDir is set ONLY inside the CCI ARM/TRIGGER + BRICK EXIT
+   // block's own flat-check below, where openDir is already known.
    if(CountTrades() == 0)
    {
       BreakEvenTriggered = false;
       T1_WasOpen         = false;
       CCIArmedForExit     = false;
-      if(LastLegDirection != 0)
-      {
-         BlockedDir = LastLegDirection;
-         GlobalVariableSet(GV_BLOCK(), (double)BlockedDir);
-      }
       GlobalVariableSet(GV_BEF(), 0.0);
       GlobalVariableSet(GV_T1(),  0.0);
       GlobalVariableSet(GV_ARM(), 0.0);
@@ -1861,7 +1858,6 @@ void OnTick()
             Print("EA: CCI arm/trigger exit closed ticket=", t,
                   " openDir=", openDir, " cciDirNow=", cciDirNow, " brickDir=", brickDir);
             CCIArmedForExit  = false;
-            LastLegDirection = openDir;
             GlobalVariableSet(GV_ARM(), 0.0);
             VirtualRemove(t);
             RemoveKnownTicket(t);
@@ -1880,9 +1876,13 @@ void OnTick()
          BreakEvenTriggered = false;
          T1_WasOpen         = false;
          CCIArmedForExit     = false;
-         if(LastLegDirection != 0)
+         // BlockedDir is set HERE ONLY -- per request, SL and TP closes
+         // (handled elsewhere) should allow an immediate same-direction
+         // re-entry; only the CCI arm/trigger exit (this block) risks a
+         // same-bar close-then-reopen loop, so only it blocks.
+         if(closeNow && openDir != 0)
          {
-            BlockedDir = LastLegDirection;
+            BlockedDir = openDir;
             GlobalVariableSet(GV_BLOCK(), (double)BlockedDir);
          }
          GlobalVariableSet(GV_BEF(), 0.0);
@@ -1923,12 +1923,11 @@ void OnTick()
    // with the already-decided direction before entry is permitted. Both
    // RC96 and Jerk are entry-only -- the exit (CCI arm/trigger + brick)
    // never calls either. Finally, BlockedDir vetoes entryDir if it
-   // matches the direction of whichever batch most recently closed --
-   // that direction stays blocked until the OPPOSITE direction's entry
-   // condition fires at least once (see the "Clean up flags when flat"
-   // blocks that set BlockedDir, and OpenAll() which only updates
-   // BlockedDir implicitly -- entryDir itself becoming the new direction
-   // naturally becomes BlockedDir once THIS batch eventually closes).
+   // matches the direction of whichever batch most recently closed via
+   // the CCI arm/trigger exit specifically (SL and TP closes never set
+   // BlockedDir, so they always allow an immediate same-direction
+   // re-entry) -- that direction stays blocked until the OPPOSITE
+   // direction's entry condition fires at least once.
    if(ReadyToTrade && !WaitingForNewCycle &&
       CountTrades() == 0 && AllowNewEntries)
    {
