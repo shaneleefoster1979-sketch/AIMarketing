@@ -659,7 +659,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI(+-100 latched trigger)+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI reversal, 4-brick SL/TP, post-TP1 SL=live tick, ReEntryMode=", ReEntryMode, " | AI temporarily OFF ===");
+   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI(+-100 latched trigger)+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI(live)+brick reversal, 4-brick SL/TP, post-TP1 SL=live tick, ReEntryMode=", ReEntryMode, " | AI temporarily OFF ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -858,6 +858,22 @@ int CCI_Dir(double cci)
       GlobalVariableSet(GV_CCILATCH(), -1.0);
    }
    return CCILatchedDir;
+}
+
+// CCI_LiveDir(): a non-latching companion to CCI_Dir(), used ONLY by the
+// T4 RC96+CCI reversal exit below. Requires CCI to be beyond +-100 RIGHT
+// NOW, not just "most recently crossed" -- CCI_Dir()'s latched state is
+// sticky through the whole neutral zone, so reusing it here meant T4's
+// exit was almost always getting a "CCI agrees" reading regardless of
+// where CCI actually is at the moment, leaving RC96 + the reversal brick
+// to decide T4's exit on their own in practice. This keeps T4's exit
+// demanding genuine current CCI extremity alongside the other two.
+int CCI_LiveDir(double cci)
+{
+   if(cci == EMPTY_VALUE) return 0;
+   if(cci <= -100) return  1;
+   if(cci >=  100) return -1;
+   return 0;
 }
 
 // GetJerk_Value(): reads the Jerk Indicator's confirmed signal buffer via
@@ -2020,12 +2036,17 @@ void OnTick()
    // the shared virtual SL and the CCI arm/trigger exit above: close T4
    // ALONE the instant RC(96) AND CCI are BOTH currently against T4's
    // open direction, confirmed by a reversal brick -- a direct
-   // current-state check, not an arm/trigger sequence. Example (buy
-   // T4): closes when CCI>=+100 (sell side) AND RC(96) is maroon (bearish),
-   // confirmed by a bearish brick. Mirrored for a sell T4 (CCI<=-100, RC(96)
-   // blue, confirmed by a bullish brick). T1-T3 are never touched here
-   // -- they already have their own TP and share the virtual SL / CCI
-   // arm/trigger exit above.
+   // current-state check, not an arm/trigger sequence. Uses CCI_LiveDir()
+   // (genuine current CCI extremity) here, NOT CCI_Dir()'s latched state
+   // -- the latch is sticky through the whole neutral zone, which was
+   // making the CCI leg of this check satisfied almost all the time
+   // regardless of where CCI actually was, leaving T4's exit effectively
+   // decided by RC96 + the reversal brick alone. Example (buy T4): closes
+   // when CCI is currently >=+100 (sell side) AND RC(96) is maroon
+   // (bearish), confirmed by a bearish brick. Mirrored for a sell T4
+   // (CCI currently <=-100, RC(96) blue, confirmed by a bullish brick).
+   // T1-T3 are never touched here -- they already have their own TP and
+   // share the virtual SL / CCI arm/trigger exit above.
    if(CountTrades() > 0)
    {
       for(int ti = OrdersTotal() - 1; ti >= 0; ti--)
@@ -2036,7 +2057,7 @@ void OnTick()
 
          int t4Dir     = (OrderType() == OP_BUY) ? 1 : -1;
          int rc96Dir4  = RC96_Dir();
-         int cciDir4   = CCI_Dir(GetCCI_Value(1));
+         int cciDir4   = CCI_LiveDir(GetCCI_Value(1));
          int brickDir4 = ClosedBrickDir();
 
          bool t4Flip = (rc96Dir4 == -t4Dir) && (cciDir4 == -t4Dir) && (brickDir4 == -t4Dir);
