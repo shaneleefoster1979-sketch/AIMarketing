@@ -29,38 +29,23 @@
 // |     same fixed distance -- the same "effort" concept, measured in  |
 // |     time instead of ticks.                                        |
 // |                                                                  |
-// |   THREE COMPONENTS, combined into two signal types:               |
+// |   SIGNAL (one type -- orange diamonds):                           |
 // |                                                                  |
-// |   1. PRESSURE: this brick's effort vs. the recent average          |
-// |      (VolumeLookback bricks). A brick with effort well above       |
-// |      average took unusual work to form -- either a genuine         |
-// |      surge in its own direction, or a fight at that level that     |
-// |      eventually resolved.                                          |
+// |   REVERSAL SNIPER (absorption/exhaustion): a brick with unusually  |
+// |   HIGH effort (PRESSURE, vs. the VolumeLookback-bar recent          |
+// |   average) immediately followed by a brick that REVERSES instead   |
+// |   of continuing -- all that work failed to keep pushing price the  |
+// |   same way, a classic exhaustion signature. Gated by                |
+// |   AbsorptionThreshold. Drawn one brick late, at the reversal        |
+// |   brick itself (confirmed only once it has closed), same            |
+// |   confirmation convention used throughout this project's EA        |
+// |   exits.                                                            |
 // |                                                                  |
-// |   2. CUMULATIVE DELTA/SPEED (approximated): each brick's effort,    |
-// |      signed by its own direction (+ for a bullish brick, - for     |
-// |      bearish), summed over DeltaLookback bricks -- a rough proxy   |
-// |      for whether recent net flow favors buyers or sellers. This    |
-// |      is the weakest approximation here either way: it assumes a   |
-// |      brick's own direction tells you which side was aggressive,    |
-// |      which isn't always true, but it's the best signal available   |
-// |      without real bid/ask-tagged ticks.                            |
-// |                                                                  |
-// |   3. ABSORPTION: a brick with unusually HIGH effort immediately    |
-// |      followed by a brick that REVERSES instead of continuing --    |
-// |      all that work failed to keep pushing price the same way, a    |
-// |      classic exhaustion signature.                                 |
-// |                                                                  |
-// |   SIGNALS:                                                        |
-// |   - MOMENTUM SNIPER (continuation): pressure surge in a brick's    |
-// |     own direction, confirmed by cumulative delta/speed agreeing    |
-// |     with that same direction. Drawn as an arrow in the brick's     |
-// |     own direction color.                                           |
-// |   - REVERSAL SNIPER (absorption/exhaustion): an absorption-level    |
-// |     effort brick whose very next brick reverses. Drawn one brick   |
-// |     late (confirmed only once the reversal brick has closed),      |
-// |     same confirmation convention used throughout this project's    |
-// |     EA exits.                                                      |
+// |   Cumulative delta/speed (each brick's effort, signed by its own    |
+// |   direction, summed over DeltaLookback bricks) is still computed    |
+// |   and shown on the dashboard as a rough buy/sell-leaning readout,   |
+// |   but no longer drives a signal of its own -- the momentum arrows   |
+// |   that used to combine pressure + delta were removed by request.    |
 // +------------------------------------------------------------------+
 #property copyright "OrderFlowSniper"
 #property strict
@@ -68,7 +53,6 @@
 #property indicator_buffers 0
 
 input int    VolumeLookback       = 50;    // bricks, baseline average volume window
-input double PressureThreshold    = 1.5;   // brick volume must be >= this x the average to count as a momentum surge
 input int    DeltaLookback        = 20;    // bricks, cumulative delta window
 input double AbsorptionThreshold  = 2.2;   // brick volume multiple that counts as absorption-level effort
 
@@ -77,8 +61,6 @@ input double PsychLevelStep       = 0.50;  // round-number spacing (e.g. 0.50 = 
 input color  PsychLevelColor      = clrGray;
 
 input bool   ShowDashboard        = true;
-input color  MomentumBuyColor     = clrLime;
-input color  MomentumSellColor    = clrRed;
 input color  ReversalColor        = clrOrange;
 input int    ArrowSize            = 2;
 input int    LookbackBars         = 3000;  // how many bricks back to scan/draw signals for
@@ -140,21 +122,6 @@ double CumulativeDelta(int i, int bars, bool realVolume)
       sum += dir * BrickEffort(k, bars, realVolume);
    }
    return sum;
-}
-
-void DrawMomentumArrow(int i, int dir)
-{
-   string name = OBJ_PREFIX + "Mom_" + TimeToStr(Time[i], TIME_DATE|TIME_SECONDS);
-   if(ObjectFind(0, name) >= 0) return;
-   int    code  = (dir == 1) ? 233 : 234;   // wingdings up/down arrow
-   double price = (dir == 1) ? Low[i] - 10 * Point : High[i] + 10 * Point;
-   color  clr   = (dir == 1) ? MomentumBuyColor : MomentumSellColor;
-   ObjectCreate(0, name, OBJ_ARROW, 0, Time[i], price);
-   ObjectSetInteger(0, name, OBJPROP_ARROWCODE, code);
-   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
-   ObjectSetInteger(0, name, OBJPROP_WIDTH, ArrowSize);
-   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
-   ObjectSetString(0, name, OBJPROP_TOOLTIP, "Momentum Sniper " + (dir == 1 ? "BUY" : "SELL"));
 }
 
 void DrawReversalMarker(int i, int newDir)
@@ -256,12 +223,6 @@ int OnCalculate(const int rates_total,
       double avgEffort = AvgEffort(i, bars, realVolume);
       if(avgEffort <= 0) continue;
       double pressure = BrickEffort(i, bars, realVolume) / avgEffort;
-      double delta = CumulativeDelta(i, bars, realVolume);
-
-      // Momentum Sniper: a pressure surge in this brick's own direction,
-      // confirmed by cumulative delta agreeing with that direction.
-      if(pressure >= PressureThreshold && delta * dir > 0)
-         DrawMomentumArrow(i, dir);
 
       // Reversal Sniper: THIS brick was absorption-level effort, and the
       // VERY NEXT brick (i-1, chronologically after i) reversed instead
