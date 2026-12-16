@@ -93,7 +93,7 @@ void LogTrades()
 // |   VIRTUAL SL/TP + PERSISTENT STATE (survives MT4 restart)        |
 // |                                                                  |
 // |   Three-way agreement rule: RC(96) (RC_SecondaryPeriod), CCI       |
-// |   (native iCCI(): CCI > 0 = buy, CCI < 0 = sell), and the         |
+// |   (native iCCI(): CCI <= -100 = buy, CCI >= +100 = sell), and the |
 // |   just-closed brick must ALL agree on the same direction before   |
 // |   entry is permitted (UseRC96Filter drops RC96 out of the vote    |
 // |   when off). Jerk is back in too, as an additional entry GATE     |
@@ -179,7 +179,7 @@ input bool   Trade1Enabled         = true;
 input bool   Trade2Enabled         = true;
 input bool   Trade3Enabled         = true;
 input bool   Trade4Enabled         = true;
-input int    CCI_Period            = 14;    // standard CCI period. CCI is now the SOLE direction source for both entry and exit: CCI > 0 = buy side, CCI < 0 = sell side. Uses MT4's native built-in iCCI() -- same formula as MetaQuotes' stock CCI.mq4 (typical price, 0.015 constant), no custom indicator needed.
+input int    CCI_Period            = 14;    // standard CCI period. CCI is now the SOLE direction source for both entry and exit: CCI <= -100 = buy side, CCI >= +100 = sell side (a wide neutral zone in between gives no direction). Uses MT4's native built-in iCCI() -- same formula as MetaQuotes' stock CCI.mq4 (typical price, 0.015 constant), no custom indicator needed.
 input bool   UseRC96Filter         = true;  // Gate (not a direction source): require RC(RC_SecondaryPeriod) to AGREE with the CCI+brick entry direction before entry is permitted -- the OVERALL TREND filter. Entry-only -- NOT part of the exit.
 input int    RC_SecondaryPeriod    = 96;    // the only RC period left in this file -- used solely as the UseRC96Filter overall-trend confirmation
 input bool   UseJerkFilter         = true;  // Gate (not a direction source): require Jerk to AGREE with the CCI+brick entry direction (Jerk>0=buy, Jerk<0=sell -- normal/momentum sign) before entry is permitted. Entry-only -- NOT part of the exit.
@@ -644,7 +644,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI reversal, 4-brick SL/TP, post-TP1 SL=live tick, SLReEntryMode=", SLReEntryMode, " | AI temporarily OFF ===");
+   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI(+-100 threshold)+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI reversal, 4-brick SL/TP, post-TP1 SL=live tick, SLReEntryMode=", SLReEntryMode, " | AI temporarily OFF ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -813,15 +813,20 @@ double GetCCI_Value(int shift)
 }
 
 // CCI_Dir(): the ONE place that turns a raw GetCCI_Value() reading into a
-// +1/-1/0 direction, everywhere in this file. Per request: CCI > 0 = buy
-// side, CCI < 0 = sell side. Used as the third voter alongside RC96_Dir()
-// and brick direction for ENTRY, and alone (with brick) to detect a
-// zero-line CROSSOVER for the EXIT -- RC96 is not part of the exit.
+// +1/-1/0 direction, everywhere in this file. Per request: CCI at or
+// below -100 = buy side, CCI at or above +100 = sell side -- a wide
+// neutral zone between -100 and +100 gives no direction at all (0),
+// same handling as EMPTY_VALUE. Used as the third voter alongside
+// RC96_Dir() and brick direction for ENTRY, and alone (with brick) to
+// detect the arm/trigger sequence for the EXIT -- RC96 is not part of
+// the exit. Everything downstream of this function (entry's three-way
+// agreement, the exit's arm/trigger logic) is unchanged; only this
+// threshold is.
 int CCI_Dir(double cci)
 {
    if(cci == EMPTY_VALUE) return 0;
-   if(cci >  0) return  1; // CCI above zero -> buy side
-   if(cci <  0) return -1; // CCI below zero -> sell side
+   if(cci <= -100) return  1; // CCI at or below -100 -> buy side
+   if(cci >=  100) return -1; // CCI at or above +100 -> sell side
    return 0;
 }
 
@@ -1853,9 +1858,9 @@ void OnTick()
    // confirmed by a REVERSAL brick (brick printing AGAINST the open
    // direction -- same reversal-brick convention every other exit in
    // this project uses; a brick printing WITH the open direction never
-   // confirms a close). Example (buy): entry requires CCI>0; while
-   // open, CCI crossing below 0 only arms the exit (stays open); CCI
-   // then crossing back above 0, confirmed by a BEARISH brick, is what
+   // confirms a close). Example (buy): entry requires CCI<=-100; while
+   // open, CCI crossing to >=+100 only arms the exit (stays open); CCI
+   // then crossing back to <=-100, confirmed by a BEARISH brick, is what
    // actually closes it -- a bullish brick on that same crossing does
    // NOT close it. RC(96) and brick drift in between (while merely
    // armed) are ignored -- only CCI's own round trip plus the final
@@ -1976,8 +1981,8 @@ void OnTick()
    // ALONE the instant RC(96) AND CCI are BOTH currently against T4's
    // open direction, confirmed by a reversal brick -- a direct
    // current-state check, not an arm/trigger sequence. Example (buy
-   // T4): closes when CCI<0 (sell side) AND RC(96) is maroon (bearish),
-   // confirmed by a bearish brick. Mirrored for a sell T4 (CCI>0, RC(96)
+   // T4): closes when CCI>=+100 (sell side) AND RC(96) is maroon (bearish),
+   // confirmed by a bearish brick. Mirrored for a sell T4 (CCI<=-100, RC(96)
    // blue, confirmed by a bullish brick). T1-T3 are never touched here
    // -- they already have their own TP and share the virtual SL / CCI
    // arm/trigger exit above.
@@ -2074,7 +2079,7 @@ void OnTick()
 
    // --- ENTRY CHECK (RC96 + CCI + brick three-way agreement, Jerk gate,
    // same-direction re-entry block) ---
-   // RC(RC_SecondaryPeriod), CCI (CCI>0=buy, CCI<0=sell), and the just-
+   // RC(RC_SecondaryPeriod), CCI (CCI<=-100=buy, CCI>=+100=sell), and the just-
    // closed brick must ALL agree on the same direction -- RC(6) has
    // been removed entirely, it is not part of this at all. UseRC96Filter
    // =false drops RC96 out of the vote entirely (CCI+brick only). Jerk
