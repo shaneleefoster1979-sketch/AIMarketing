@@ -1,6 +1,6 @@
 // +------------------------------------------------------------------+
 // |   Session Open Lines                                              |
-// |   Draws a horizontal line at the opening price of each major FX  |
+// |   Draws a vertical line at the opening TIME of each major FX     |
 // |   trading session, every day: Sydney, Tokyo, London, New York --  |
 // |   together these cover the full 24-hour global market.            |
 // |                                                                  |
@@ -40,7 +40,6 @@ input int   NewYork_OpenMinUTC  = 0;
 input int   BrokerGMTOffsetHours = 2;   // Your broker server clock's CURRENT offset from UTC/GMT -- the one setting to update when it shifts
 
 input int   LookbackDays        = 30;   // How many days back to draw session lines for
-input int   LineLengthHours     = 24;   // How many hours forward each line extends
 input int   LineWidth           = 1;
 input int   LineStyleInput      = STYLE_DOT;
 
@@ -99,14 +98,11 @@ void DrawSessionLines(string label, int utcHour, int utcMin, color clr)
          string name = OBJ_PREFIX + label + "_" + dayKey;
          if(ObjectFind(0, name) < 0)
          {
-            datetime t1    = Time[i];
-            datetime t2    = t1 + LineLengthHours * 3600;
-            double   price = Open[i];
-            ObjectCreate(0, name, OBJ_TREND, 0, t1, price, t2, price);
+            datetime t1 = Time[i];
+            ObjectCreate(0, name, OBJ_VLINE, 0, t1, 0);
             ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
             ObjectSetInteger(0, name, OBJPROP_WIDTH, LineWidth);
             ObjectSetInteger(0, name, OBJPROP_STYLE, LineStyleInput);
-            ObjectSetInteger(0, name, OBJPROP_RAY_RIGHT, false);
             ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
             ObjectSetString(0, name, OBJPROP_TOOLTIP, label + " open " + TimeToStr(t1, TIME_DATE|TIME_MINUTES));
          }
