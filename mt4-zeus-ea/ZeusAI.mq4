@@ -180,8 +180,8 @@ input bool   Trade2Enabled         = true;
 input bool   Trade3Enabled         = true;
 input bool   Trade4Enabled         = true;
 input int    CCI_Period            = 14;    // standard CCI period. CCI is now the SOLE direction source for both entry and exit, triggered by CCI_BuyThreshold/CCI_SellThreshold below (a neutral zone in between gives no direction). Uses MT4's native built-in iCCI() -- same formula as MetaQuotes' stock CCI.mq4 (typical price, 0.015 constant), no custom indicator needed.
-input double CCI_BuyThreshold       = -75;  // CCI at or below this level triggers the buy side (CCI_Dir()'s latch, and CCI_LiveDir()'s instantaneous check for T4's exit). Was a fixed -100.
-input double CCI_SellThreshold      = 75;   // CCI at or above this level triggers the sell side. Was a fixed +100.
+input double CCI_BuyThreshold       = -100; // CCI at or below this level triggers the buy side (CCI_Dir()'s latch, and CCI_LiveDir()'s instantaneous check for T4's exit).
+input double CCI_SellThreshold      = 100;  // CCI at or above this level triggers the sell side.
 input bool   UseRC96Filter         = true;  // Gate (not a direction source): require RC(RC_SecondaryPeriod) to AGREE with the CCI+brick entry direction before entry is permitted -- the OVERALL TREND filter. Entry-only -- NOT part of the exit.
 input int    RC_SecondaryPeriod    = 96;    // the only RC period left in this file -- used solely as the UseRC96Filter overall-trend confirmation
 input bool   UseJerkFilter         = true;  // Gate (not a direction source): require Jerk to AGREE with the CCI+brick entry direction (Jerk>0=buy, Jerk<0=sell -- normal/momentum sign) before entry is permitted. Entry-only -- NOT part of the exit.
