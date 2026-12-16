@@ -190,7 +190,7 @@ input int    Jerk_LPD_Period        = 5;    // must match the real Jerk Indicato
 input int    Jerk_Buffer            = 5;    // confirmed buffer index -- the only colored (DeepSkyBlue) line
 input double Jerk_ClampMax          = 25.0; // raw value is clamped to +-this before use, matching the indicator's own fixed scale
 input bool   AllowNewEntries       = true;  // Uncheck to pause entries after manual close
-input bool   SLReEntryMode         = true;  // If true (default): the moment SL closes a batch, for ANY reason, immediately open a fresh batch in the SAME direction as the original entry. False disables this entirely.
+input bool   ReEntryMode           = true;  // If true (default): after SL closes a batch for ANY reason, reopen the SAME direction, unconditionally (no CCI/RC96/Jerk/brick check), the moment a closed brick's price comes back to that batch's original entry price. False disables this entirely.
 input bool   BypassRenkoResetGate   = false; // TESTER ONLY: skip the Renko-reset unlock handshake (leave false for live)
 input int    RenkoResetTimeoutSeconds = 60; // Auto-unlock entries if Renko Reset script hasn't run within this many seconds
 input double MaxLotsPerTrade       = 50.0;  // Broker max lot size per trade
@@ -233,18 +233,19 @@ bool CCIArmedForExit    = false;
 // it survives a restart.
 int  BlockedDir         = 0;
 
-// SL Re-Entry Mode (SLReEntryMode input): once an SL closes a batch, for
-// ANY reason (pre-breakeven brick-count, post-breakeven live-tick, or
-// the chart-not-settled price fallback), that SAME direction is
-// remembered here and a fresh batch opens in it on the very next pass
-// through the entry checks -- unconditionally, skipping the normal
-// CCI/RC96/Jerk/brick checks, since this is a mechanical retry of the
-// same trade, not a fresh independent signal. 0 = nothing pending.
+// Re-Entry Mode (ReEntryMode input): once an SL closes a batch, for ANY
+// reason (pre-breakeven brick-count, post-breakeven live-tick, or the
+// chart-not-settled price fallback), the direction and original entry
+// price of that batch are remembered here. The moment a closed brick's
+// price reaches back to ReEntryPrice, a fresh batch reopens in
+// ReEntryDirection -- unconditionally, skipping the normal CCI/RC96/
+// Jerk/brick entry checks entirely, since the whole point is "the same
+// setup, retried," not a fresh independent signal. 0 = nothing pending.
 // Cleared (along with BlockedDir) the instant ANY new batch opens in
-// OpenAll(). Not persisted -- this fires within the same OnTick() pass
-// the SL hit in (or the next one, if some gate briefly blocks it), so
-// there is no meaningful restart window to protect.
-int PendingReEntryDir = 0;
+// OpenAll(), so a stale pending re-entry from before some unrelated
+// trade opened can never fire later. Persisted so it survives a restart.
+int    ReEntryDirection = 0;
+double ReEntryPrice     = 0;
 
 // Latched CCI trigger direction -- see CCI_Dir()'s declaration comment.
 // 0 = no +-100 crossover has ever happened yet. Persisted so it
@@ -322,6 +323,8 @@ string GV_T1()            { return "EA_T1_"   + IntegerToString(MagicNumber); }
 string GV_ARM()           { return "EA_ARM_"  + IntegerToString(MagicNumber); }
 string GV_BLOCK()         { return "EA_BLOCK_" + IntegerToString(MagicNumber); }
 string GV_CCILATCH()      { return "EA_CCILATCH_" + IntegerToString(MagicNumber); }
+string GV_REDIR()         { return "EA_REDIR_" + IntegerToString(MagicNumber); }
+string GV_REPRICE()       { return "EA_REPRICE_" + IntegerToString(MagicNumber); }
 
 // +------------------------------------------------------------------+
 // STATE FILE PERSISTENCE
@@ -642,6 +645,10 @@ void RestoreStateFromGlobalVariables()
       BlockedDir = (int)GlobalVariableGet(GV_BLOCK());
    if(GlobalVariableCheck(GV_CCILATCH()))
       CCILatchedDir = (int)GlobalVariableGet(GV_CCILATCH());
+   if(GlobalVariableCheck(GV_REDIR()))
+      ReEntryDirection = (int)GlobalVariableGet(GV_REDIR());
+   if(GlobalVariableCheck(GV_REPRICE()))
+      ReEntryPrice = GlobalVariableGet(GV_REPRICE());
 
    if(tradesFound)
       Print("EA: Restart detected with open trades - state restored.");
@@ -652,7 +659,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI(+-100 latched trigger)+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI reversal, 4-brick SL/TP, post-TP1 SL=live tick, SLReEntryMode=", SLReEntryMode, " | AI temporarily OFF ===");
+   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI(+-100 latched trigger)+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI reversal, 4-brick SL/TP, post-TP1 SL=live tick, ReEntryMode=", ReEntryMode, " | AI temporarily OFF ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -747,6 +754,8 @@ void OnDeinit(const int reason)
    GlobalVariableSet(GV_ARM(), CCIArmedForExit     ? 1.0 : 0.0);
    GlobalVariableSet(GV_BLOCK(), (double)BlockedDir);
    GlobalVariableSet(GV_CCILATCH(), (double)CCILatchedDir);
+   GlobalVariableSet(GV_REDIR(), (double)ReEntryDirection);
+   GlobalVariableSet(GV_REPRICE(), ReEntryPrice);
 
    // Re-save all ticket SL/TP/BE values as a safety net
    // VirtualStore already saves these on open and update,
@@ -1303,14 +1312,17 @@ void OpenAll(int type, int slPoints, int &tpPoints[])
    // any number of unrelated SL/TP closes on the other side.
    BlockedDir = 0;
    // Any new batch opening -- whether from the normal entry check or
-   // SL Re-Entry Mode itself firing -- clears any pending re-entry.
-   // Without this, a stale pending re-entry from before some unrelated
-   // trade opened could fire later and open an unexpected position.
-   PendingReEntryDir = 0;
+   // Re-Entry Mode itself firing -- clears any pending re-entry. Without
+   // this, a stale pending re-entry from before some unrelated trade
+   // opened could fire later and open an unexpected position.
+   ReEntryDirection = 0;
+   ReEntryPrice     = 0;
    GlobalVariableSet(GV_T1(),  1.0);
    GlobalVariableSet(GV_BEF(), 0.0);
    GlobalVariableSet(GV_ARM(), 0.0);
    GlobalVariableSet(GV_BLOCK(), 0.0);
+   GlobalVariableSet(GV_REDIR(), 0.0);
+   GlobalVariableSet(GV_REPRICE(), 0.0);
 
    Print("EA: Opened ", (type == OP_BUY) ? "BUY" : "SELL",
          " x4 | Entry=", entry, " | CandleClose=", candleClose,
@@ -1443,17 +1455,24 @@ void CheckVirtualSL()
    {
       int ticket = qTickets[q];
       if(!OrderSelect(ticket, SELECT_BY_TICKET, MODE_TRADES)) continue;
-      double cp          = (OrderType() == OP_BUY) ? Bid : Ask;
-      int    stoppedType = OrderType();
+      double cp           = (OrderType() == OP_BUY) ? Bid : Ask;
+      int    stoppedType  = OrderType();
+      double stoppedEntry = OrderOpenPrice();
       if(OrderClose(ticket, OrderLots(), cp, Slippage))
       {
-         // SL Re-Entry Mode: remember this SAME batch's direction, no
-         // matter which of the three SL branches above triggered the
-         // close. The entry-check block in OnTick() opens a fresh,
-         // unconditional batch in that same direction on its next pass.
-         // See PendingReEntryDir's declaration comment.
-         if(SLReEntryMode)
-            PendingReEntryDir = (stoppedType == OP_BUY) ? 1 : -1;
+         // Re-Entry Mode: remember this batch's direction and entry price,
+         // no matter which of the three SL branches above triggered the
+         // close -- the entry-check block in OnTick() opens a fresh,
+         // unconditional batch in that same direction once a closed
+         // brick's price comes back to this level. See ReEntryDirection's
+         // declaration comment.
+         if(ReEntryMode)
+         {
+            ReEntryDirection = (stoppedType == OP_BUY) ? 1 : -1;
+            ReEntryPrice     = stoppedEntry;
+            GlobalVariableSet(GV_REDIR(), (double)ReEntryDirection);
+            GlobalVariableSet(GV_REPRICE(), ReEntryPrice);
+         }
 
          if(BreakEvenTriggered)
          {
@@ -2075,27 +2094,33 @@ void OnTick()
             " trades=", CountTrades(), " allowNew=", AllowNewEntries);
    }
 
-   // --- SL RE-ENTRY MODE (SLReEntryMode input) ---
+   // --- RE-ENTRY MODE (ReEntryMode input) ---
    // An SL closed a batch (any of the three SL branches, any reason) and
-   // PendingReEntryDir is still set to that SAME batch's direction. Open
-   // a fresh batch in it immediately -- UNCONDITIONALLY, skipping
-   // CCI/RC96/Jerk/brick entirely, since this is a mechanical retry of
-   // the same trade, not a fresh signal. Always uses the fixed
-   // StopLossPoints/TP1-4 ladder (never the AI path) for the same
-   // reason. Subject to the same core safety gates as a normal entry
-   // (ready, not mid-cycle-wait, flat, entries allowed) -- just not the
-   // direction-confirmation ones.
-   if(SLReEntryMode && PendingReEntryDir != 0 &&
+   // ReEntryDirection/ReEntryPrice are still pending. The moment a closed
+   // brick's price comes back to that batch's original entry price,
+   // reopen the SAME direction -- UNCONDITIONALLY, skipping CCI/RC96/
+   // Jerk/brick entirely, since this is a mechanical retry of the same
+   // setup, not a fresh signal. Always uses the fixed StopLossPoints/
+   // TP1-4 ladder (never the AI path) for the same reason. Subject to the
+   // same core safety gates as a normal entry (ready, not mid-cycle-wait,
+   // flat, entries allowed) -- just not the direction-confirmation ones.
+   if(ReEntryMode && ReEntryDirection != 0 &&
       ReadyToTrade && !WaitingForNewCycle &&
       CountTrades() == 0 && AllowNewEntries)
    {
-      int reDir = PendingReEntryDir;
-      Print("EA: SL Re-Entry Mode triggered -- reopening ", (reDir == 1 ? "BUY" : "SELL"),
-            " (same direction as the stopped-out trade)");
-      int tpArrRe[4];
-      tpArrRe[0] = TP1; tpArrRe[1] = TP2; tpArrRe[2] = TP3; tpArrRe[3] = TP4;
-      if(reDir == 1) OpenAll(OP_BUY,  StopLossPoints, tpArrRe);
-      else            OpenAll(OP_SELL, StopLossPoints, tpArrRe);
+      double reClose = Close[1];
+      bool   reHit = (ReEntryDirection == 1 && reClose >= ReEntryPrice) ||
+                     (ReEntryDirection == -1 && reClose <= ReEntryPrice);
+      if(reHit)
+      {
+         Print("EA: Re-Entry Mode triggered -- price closed back at entry (",
+               DoubleToStr(ReEntryPrice, Digits), ") -- reopening ",
+               (ReEntryDirection == 1 ? "BUY" : "SELL"));
+         int tpArrRe[4];
+         tpArrRe[0] = TP1; tpArrRe[1] = TP2; tpArrRe[2] = TP3; tpArrRe[3] = TP4;
+         if(ReEntryDirection == 1) OpenAll(OP_BUY,  StopLossPoints, tpArrRe);
+         else                      OpenAll(OP_SELL, StopLossPoints, tpArrRe);
+      }
    }
 
    // --- ENTRY CHECK (RC96 + CCI + brick three-way agreement, Jerk gate,
