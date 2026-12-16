@@ -630,7 +630,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-14 | Entry=RC96+CCI+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI reversal, 4-brick SL/TP | AI temporarily OFF ===");
+   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI reversal, 4-brick SL/TP, post-TP1 SL=live tick | AI temporarily OFF ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -969,8 +969,12 @@ void AI_LoadEquityHistory()
 }
 
 // Appends one (time, equity) snapshot -- called once per closed brick,
-// same cadence the training data used. Appends to the file (not a full
-// rewrite) since this log only ever grows-then-trims.
+// same cadence the training data used. Normally appends to the file
+// (cheap); when the in-memory array trims down to AI_MAX_EQUITY_HISTORY,
+// the file is REWRITTEN from scratch to match -- otherwise the on-disk
+// file would keep growing forever even though the in-memory array stays
+// capped, exactly what let it reach 30MB+ across a long optimization run
+// and stall OnInit()'s AI_LoadEquityHistory() on the next attach.
 void AI_SaveEquitySnapshot(datetime t, double eq)
 {
    ArrayResize(aiEquityTime,  aiEquityCount + 1);
@@ -979,6 +983,7 @@ void AI_SaveEquitySnapshot(datetime t, double eq)
    aiEquityValue[aiEquityCount] = eq;
    aiEquityCount++;
 
+   bool trimmed = false;
    if(aiEquityCount > AI_MAX_EQUITY_HISTORY)
    {
       int trimCount = aiEquityCount - AI_MAX_EQUITY_HISTORY;
@@ -990,6 +995,19 @@ void AI_SaveEquitySnapshot(datetime t, double eq)
       ArrayResize(aiEquityTime,  AI_MAX_EQUITY_HISTORY);
       ArrayResize(aiEquityValue, AI_MAX_EQUITY_HISTORY);
       aiEquityCount = AI_MAX_EQUITY_HISTORY;
+      trimmed = true;
+   }
+
+   if(trimmed)
+   {
+      int wh = FileOpen(AI_EquityFile, FILE_WRITE|FILE_CSV|FILE_COMMON);
+      if(wh != INVALID_HANDLE)
+      {
+         for(int i = 0; i < aiEquityCount; i++)
+            FileWrite(wh, TimeToStr(aiEquityTime[i], TIME_DATE|TIME_SECONDS), DoubleToStr(aiEquityValue[i], 2));
+         FileClose(wh);
+      }
+      return;
    }
 
    int handle = FileOpen(AI_EquityFile, FILE_READ|FILE_WRITE|FILE_CSV|FILE_COMMON);
@@ -1300,8 +1318,10 @@ void CheckVirtualSL()
    // Post-breakeven: BreakEvenTriggered is global and MoveAllToBE() moves
    // EVERY open leg's vSL to the exact entry price at once, so once that's
    // happened the stop genuinely IS a fixed price (that's what breakeven
-   // means) and brick-counting no longer applies -- revert to the
-   // original price-cross check for all legs together.
+   // means) and brick-counting no longer applies. Checked against LIVE
+   // Bid/Ask every tick here (not candle close) -- once TP1 has been hit,
+   // an intrabar touch of breakeven should close immediately rather than
+   // only being caught if the brick happens to close back through it.
    double candleClose = Close[1];
    int    qTickets[10];
    int    qCount = 0;
@@ -1314,16 +1334,25 @@ void CheckVirtualSL()
       int ticket = OrderTicket();
       bool hit = false;
 
-      if(BreakEvenTriggered || !ChartHasSettled())
+      if(BreakEvenTriggered)
       {
-         // Post-breakeven: the stop IS a fixed price, brick-counting never
-         // applies here regardless of settle state.
+         // Post-breakeven (TP1 already hit): live price, every tick --
+         // see note above CheckVirtualSL().
+         double vsl = VirtualGetSL(ticket);
+         if(vsl == 0) continue;
+         double livePrice = (OrderType() == OP_BUY) ? Bid : Ask;
+         if(OrderType() == OP_BUY  && livePrice <= vsl) hit = true;
+         if(OrderType() == OP_SELL && livePrice >= vsl) hit = true;
+      }
+      else if(!ChartHasSettled())
+      {
          // Pre-breakeven but chart not yet settled: brick-counting depends
          // on the WHOLE bar history back to entry being intact, which this
          // project has seen NOT be true immediately after a restart -- fall
          // back to the original, chart-integrity-independent price check
-         // using the informational vSL level until enough real time has
-         // passed to trust iBarShift()-based brick counts again.
+         // using the informational vSL level (candle close only) until
+         // enough real time has passed to trust iBarShift()-based brick
+         // counts again.
          double vsl = VirtualGetSL(ticket);
          if(vsl == 0) continue;
          if(OrderType() == OP_BUY  && candleClose <= vsl) hit = true;
@@ -1374,8 +1403,8 @@ void CheckVirtualSL()
       {
          if(BreakEvenTriggered)
          {
-            Print("EA: VSL hit (breakeven price) - closed ticket=", ticket,
-                  " CandleClose=", candleClose, " VSL=", VirtualGetSL(ticket));
+            Print("EA: VSL hit (breakeven price, live tick) - closed ticket=", ticket,
+                  " LivePrice=", cp, " VSL=", VirtualGetSL(ticket));
          }
          else if(!ChartHasSettled())
          {
@@ -1619,10 +1648,12 @@ void OnTick()
    // clear -- can never suspend an already-open trade's SL/TP protection.
    // vSL/vTP were already restored (from file, GlobalVariables, or the
    // OrderOpenPrice fallback) by RestoreStateFromGlobalVariables() in
-   // OnInit() before OnTick() ever runs, and this only ever compares them
-   // against Close[1] (the last FULLY CLOSED brick), never live Bid/Ask -
-   // so there is no "chart might still be rebuilding" risk here the way
-   // there is for new entries and the discretionary RC-flip exit below.
+   // OnInit() before OnTick() ever runs. TP and pre-breakeven SL only ever
+   // compare against Close[1] (the last FULLY CLOSED brick); POST-breakeven
+   // SL (after TP1 has hit) now checks live Bid/Ask every tick instead, so
+   // there is no "chart might still be rebuilding" risk for the brick-based
+   // checks the way there is for new entries and the discretionary RC-flip
+   // exit below.
    // ================================================================
    CheckVirtualSL();
    CheckVirtualTP();
