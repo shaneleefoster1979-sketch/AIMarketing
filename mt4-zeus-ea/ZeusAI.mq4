@@ -93,7 +93,7 @@ void LogTrades()
 // |   VIRTUAL SL/TP + PERSISTENT STATE (survives MT4 restart)        |
 // |                                                                  |
 // |   Three-way agreement rule: RC(96) (RC_SecondaryPeriod), CCI       |
-// |   (native iCCI(): CCI <= -100 = buy, CCI >= +100 = sell), and the |
+// |   (native iCCI(): CCI_BuyThreshold/CCI_SellThreshold triggers), and the |
 // |   just-closed brick must ALL agree on the same direction before   |
 // |   entry is permitted (UseRC96Filter drops RC96 out of the vote    |
 // |   when off). Jerk is back in too, as an additional entry GATE     |
@@ -179,7 +179,9 @@ input bool   Trade1Enabled         = true;
 input bool   Trade2Enabled         = true;
 input bool   Trade3Enabled         = true;
 input bool   Trade4Enabled         = true;
-input int    CCI_Period            = 14;    // standard CCI period. CCI is now the SOLE direction source for both entry and exit: CCI <= -100 = buy side, CCI >= +100 = sell side (a wide neutral zone in between gives no direction). Uses MT4's native built-in iCCI() -- same formula as MetaQuotes' stock CCI.mq4 (typical price, 0.015 constant), no custom indicator needed.
+input int    CCI_Period            = 14;    // standard CCI period. CCI is now the SOLE direction source for both entry and exit, triggered by CCI_BuyThreshold/CCI_SellThreshold below (a neutral zone in between gives no direction). Uses MT4's native built-in iCCI() -- same formula as MetaQuotes' stock CCI.mq4 (typical price, 0.015 constant), no custom indicator needed.
+input double CCI_BuyThreshold       = -75;  // CCI at or below this level triggers the buy side (CCI_Dir()'s latch, and CCI_LiveDir()'s instantaneous check for T4's exit). Was a fixed -100.
+input double CCI_SellThreshold      = 75;   // CCI at or above this level triggers the sell side. Was a fixed +100.
 input bool   UseRC96Filter         = true;  // Gate (not a direction source): require RC(RC_SecondaryPeriod) to AGREE with the CCI+brick entry direction before entry is permitted -- the OVERALL TREND filter. Entry-only -- NOT part of the exit.
 input int    RC_SecondaryPeriod    = 96;    // the only RC period left in this file -- used solely as the UseRC96Filter overall-trend confirmation
 input bool   UseJerkFilter         = true;  // Gate (not a direction source): require Jerk to AGREE with the CCI+brick entry direction (Jerk>0=buy, Jerk<0=sell -- normal/momentum sign) before entry is permitted. Entry-only -- NOT part of the exit.
@@ -248,7 +250,8 @@ int    ReEntryDirection = 0;
 double ReEntryPrice     = 0;
 
 // Latched CCI trigger direction -- see CCI_Dir()'s declaration comment.
-// 0 = no +-100 crossover has ever happened yet. Persisted so it
+// 0 = no CCI_BuyThreshold/CCI_SellThreshold crossover has ever happened
+// yet. Persisted so it
 // survives a restart, same as every other piece of EA-wide state.
 int CCILatchedDir = 0;
 
@@ -659,7 +662,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI(+-100 latched trigger)+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI(live)+brick reversal, 4-brick SL/TP, post-TP1 SL=live tick, ReEntryMode=", ReEntryMode, " | AI temporarily OFF ===");
+   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI(latched trigger, Buy<=", CCI_BuyThreshold, " Sell>=", CCI_SellThreshold, ")+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI(live)+brick reversal, 4-brick SL/TP, post-TP1 SL=live tick, ReEntryMode=", ReEntryMode, " | AI temporarily OFF ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -831,28 +834,29 @@ double GetCCI_Value(int shift)
 }
 
 // CCI_Dir(): the ONE place that turns a raw GetCCI_Value() reading into a
-// +1/-1/0 direction, everywhere in this file. -100/+100 are TRIGGER
-// LEVELS, not a "must currently be past this" requirement: the moment
-// CCI reaches <= -100 it LATCHES the buy side; the moment it reaches
-// >= +100 it LATCHES the sell side. That latched direction then holds
-// -- including while CCI sits in the neutral zone in between, where it
-// would otherwise give no reading at all -- until the OPPOSITE trigger
-// level is reached. CCILatchedDir carries this state (0 = no crossover
-// has ever happened yet), persisted so it survives a restart. Used as
-// the third voter alongside RC96_Dir() and brick direction for ENTRY,
-// and alone (with brick) to detect the arm/trigger sequence for the
-// EXIT -- RC96 is not part of the exit. Everything downstream of this
-// function (entry's three-way agreement, the exit's arm/trigger logic)
-// is unchanged; only this threshold/latching is.
+// +1/-1/0 direction, everywhere in this file. CCI_BuyThreshold/
+// CCI_SellThreshold are TRIGGER LEVELS, not a "must currently be past
+// this" requirement: the moment CCI reaches <= CCI_BuyThreshold it
+// LATCHES the buy side; the moment it reaches >= CCI_SellThreshold it
+// LATCHES the sell side. That latched direction then holds -- including
+// while CCI sits in the neutral zone in between, where it would
+// otherwise give no reading at all -- until the OPPOSITE trigger level
+// is reached. CCILatchedDir carries this state (0 = no crossover has
+// ever happened yet), persisted so it survives a restart. Used as the
+// third voter alongside RC96_Dir() and brick direction for ENTRY, and
+// alone (with brick) to detect the arm/trigger sequence for the EXIT --
+// RC96 is not part of the exit. Everything downstream of this function
+// (entry's three-way agreement, the exit's arm/trigger logic) is
+// unchanged; only this threshold/latching is.
 int CCI_Dir(double cci)
 {
    if(cci == EMPTY_VALUE) return CCILatchedDir;
-   if(cci <= -100 && CCILatchedDir != 1)
+   if(cci <= CCI_BuyThreshold && CCILatchedDir != 1)
    {
       CCILatchedDir = 1;
       GlobalVariableSet(GV_CCILATCH(), 1.0);
    }
-   else if(cci >= 100 && CCILatchedDir != -1)
+   else if(cci >= CCI_SellThreshold && CCILatchedDir != -1)
    {
       CCILatchedDir = -1;
       GlobalVariableSet(GV_CCILATCH(), -1.0);
@@ -861,18 +865,19 @@ int CCI_Dir(double cci)
 }
 
 // CCI_LiveDir(): a non-latching companion to CCI_Dir(), used ONLY by the
-// T4 RC96+CCI reversal exit below. Requires CCI to be beyond +-100 RIGHT
-// NOW, not just "most recently crossed" -- CCI_Dir()'s latched state is
-// sticky through the whole neutral zone, so reusing it here meant T4's
-// exit was almost always getting a "CCI agrees" reading regardless of
-// where CCI actually is at the moment, leaving RC96 + the reversal brick
-// to decide T4's exit on their own in practice. This keeps T4's exit
-// demanding genuine current CCI extremity alongside the other two.
+// T4 RC96+CCI reversal exit below. Requires CCI to be beyond
+// CCI_BuyThreshold/CCI_SellThreshold RIGHT NOW, not just "most recently
+// crossed" -- CCI_Dir()'s latched state is sticky through the whole
+// neutral zone, so reusing it here meant T4's exit was almost always
+// getting a "CCI agrees" reading regardless of where CCI actually is at
+// the moment, leaving RC96 + the reversal brick to decide T4's exit on
+// their own in practice. This keeps T4's exit demanding genuine current
+// CCI extremity alongside the other two.
 int CCI_LiveDir(double cci)
 {
    if(cci == EMPTY_VALUE) return 0;
-   if(cci <= -100) return  1;
-   if(cci >=  100) return -1;
+   if(cci <= CCI_BuyThreshold) return  1;
+   if(cci >= CCI_SellThreshold) return -1;
    return 0;
 }
 
@@ -1914,9 +1919,10 @@ void OnTick()
    // confirmed by a REVERSAL brick (brick printing AGAINST the open
    // direction -- same reversal-brick convention every other exit in
    // this project uses; a brick printing WITH the open direction never
-   // confirms a close). Example (buy): entry requires CCI<=-100; while
-   // open, CCI crossing to >=+100 only arms the exit (stays open); CCI
-   // then crossing back to <=-100, confirmed by a BEARISH brick, is what
+   // confirms a close). Example (buy): entry requires CCI<=CCI_BuyThreshold;
+   // while open, CCI crossing to >=CCI_SellThreshold only arms the exit
+   // (stays open); CCI then crossing back to <=CCI_BuyThreshold, confirmed
+   // by a BEARISH brick, is what
    // actually closes it -- a bullish brick on that same crossing does
    // NOT close it. RC(96) and brick drift in between (while merely
    // armed) are ignored -- only CCI's own round trip plus the final
@@ -2042,9 +2048,10 @@ void OnTick()
    // making the CCI leg of this check satisfied almost all the time
    // regardless of where CCI actually was, leaving T4's exit effectively
    // decided by RC96 + the reversal brick alone. Example (buy T4): closes
-   // when CCI is currently >=+100 (sell side) AND RC(96) is maroon
-   // (bearish), confirmed by a bearish brick. Mirrored for a sell T4
-   // (CCI currently <=-100, RC(96) blue, confirmed by a bullish brick).
+   // when CCI is currently >=CCI_SellThreshold (sell side) AND RC(96) is
+   // maroon (bearish), confirmed by a bearish brick. Mirrored for a sell
+   // T4 (CCI currently <=CCI_BuyThreshold, RC(96) blue, confirmed by a
+   // bullish brick).
    // T1-T3 are never touched here -- they already have their own TP and
    // share the virtual SL / CCI arm/trigger exit above.
    if(CountTrades() > 0)
@@ -2146,7 +2153,7 @@ void OnTick()
 
    // --- ENTRY CHECK (RC96 + CCI + brick three-way agreement, Jerk gate,
    // same-direction re-entry block) ---
-   // RC(RC_SecondaryPeriod), CCI (CCI<=-100=buy, CCI>=+100=sell), and the just-
+   // RC(RC_SecondaryPeriod), CCI (CCI<=CCI_BuyThreshold=buy, CCI>=CCI_SellThreshold=sell), and the just-
    // closed brick must ALL agree on the same direction -- RC(6) has
    // been removed entirely, it is not part of this at all. UseRC96Filter
    // =false drops RC96 out of the vote entirely (CCI+brick only). Jerk
