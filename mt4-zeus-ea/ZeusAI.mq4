@@ -190,6 +190,7 @@ input int    Jerk_LPD_Period        = 5;    // must match the real Jerk Indicato
 input int    Jerk_Buffer            = 5;    // confirmed buffer index -- the only colored (DeepSkyBlue) line
 input double Jerk_ClampMax          = 25.0; // raw value is clamped to +-this before use, matching the indicator's own fixed scale
 input bool   AllowNewEntries       = true;  // Uncheck to pause entries after manual close
+input bool   UseCCIJerkRCEntry     = true;  // SECOND, INDEPENDENT entry rule, checked only when flat and the primary CCI+brick+RC96 rule above didn't already open a batch this tick: CCI (plain sign, CCI>0=buy/CCI<0=sell -- NOT the +-100 latch the primary rule uses), Jerk, and RC96 must all independently agree on the same direction. No brick confirmation required. False disables this entirely -- the primary rule is unaffected either way.
 input bool   ReEntryMode           = true;  // If true (default): after SL closes a batch for ANY reason, reopen the SAME direction, unconditionally (no CCI/RC96/Jerk/brick check), the moment a closed brick's price comes back to that batch's original entry price. False disables this entirely.
 input bool   BypassRenkoResetGate   = false; // TESTER ONLY: skip the Renko-reset unlock handshake (leave false for live)
 input int    RenkoResetTimeoutSeconds = 60; // Auto-unlock entries if Renko Reset script hasn't run within this many seconds
@@ -659,7 +660,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI(+-100 latched trigger)+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI reversal, 4-brick SL/TP, post-TP1 SL=live tick, ReEntryMode=", ReEntryMode, " | AI temporarily OFF ===");
+   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI(+-100 latched trigger)+brick agreement+Jerk gate+same-dir block OR CCI-sign+Jerk+RC96 (UseCCIJerkRCEntry), Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI reversal, 4-brick SL/TP, post-TP1 SL=live tick, ReEntryMode=", ReEntryMode, " UseCCIJerkRCEntry=", UseCCIJerkRCEntry, " | AI temporarily OFF ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -2183,6 +2184,47 @@ void OnTick()
             if(entryDir > 0) OpenAll(OP_BUY,  StopLossPoints, tpArrFixed);
             else              OpenAll(OP_SELL, StopLossPoints, tpArrFixed);
          }
+      }
+   }
+
+   // --- SECOND ENTRY RULE (UseCCIJerkRCEntry input) ---
+   // An older, independent strategy merged in alongside the primary
+   // entry rule above: CCI (plain sign -- NOT the primary rule's +-100
+   // latch), Jerk, and RC96 all independently voting, with NO brick
+   // confirmation required at all. Only checked when still flat --
+   // if the primary rule already opened a batch this tick, CountTrades()
+   // is no longer 0 and this is skipped automatically, so only one of
+   // the two rules can ever act on the same tick. Same safety gates
+   // (ready, not mid-cycle-wait, entries allowed) and the same
+   // BlockedDir veto as the primary rule. Always uses the fixed
+   // StopLossPoints/TP1-4 ladder (never the AI path) -- this rule
+   // predates Zeus AI's stop/target selection entirely.
+   if(UseCCIJerkRCEntry &&
+      ReadyToTrade && !WaitingForNewCycle &&
+      CountTrades() == 0 && AllowNewEntries)
+   {
+      double cciAlt  = GetCCI_Value(1);
+      int    cciSign = (cciAlt > 0) ? 1 : (cciAlt < 0 ? -1 : 0);
+      int    jerkDir = Jerk_Dir(GetJerk_Value(1));
+      int    rc96Alt = RC96_Dir();
+
+      int altDir = 0;
+      if(cciSign != 0 && cciSign == jerkDir && cciSign == rc96Alt)
+         altDir = cciSign;
+
+      bool altBlocked = (altDir != 0 && altDir == BlockedDir);
+
+      Print("ZEUS-FILTER[CCI+Jerk+RC] bar=", TimeToStr(Time[1], TIME_DATE|TIME_MINUTES),
+            " cciSign=", cciSign, " jerkDir=", jerkDir, " rc96Dir=", rc96Alt,
+            " altDir=", altDir, " blockedDir=", BlockedDir, " blocked=", altBlocked,
+            " cci=", DoubleToStr(cciAlt, 2));
+
+      if(altDir != 0 && !altBlocked)
+      {
+         int tpArrAlt[4];
+         tpArrAlt[0] = TP1; tpArrAlt[1] = TP2; tpArrAlt[2] = TP3; tpArrAlt[3] = TP4;
+         if(altDir > 0) OpenAll(OP_BUY,  StopLossPoints, tpArrAlt);
+         else            OpenAll(OP_SELL, StopLossPoints, tpArrAlt);
       }
    }
 
