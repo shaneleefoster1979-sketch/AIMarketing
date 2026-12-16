@@ -246,6 +246,11 @@ int  BlockedDir         = 0;
 // there is no meaningful restart window to protect.
 int PendingReEntryDir = 0;
 
+// Latched CCI trigger direction -- see CCI_Dir()'s declaration comment.
+// 0 = no +-100 crossover has ever happened yet. Persisted so it
+// survives a restart, same as every other piece of EA-wide state.
+int CCILatchedDir = 0;
+
 // knownTickets array tracks open trades for manual close detection
 
 // ReadyToTrade: true immediately on a fresh attach with no open trades --
@@ -316,6 +321,7 @@ string GV_BEF()           { return "EA_BEF_"  + IntegerToString(MagicNumber); }
 string GV_T1()            { return "EA_T1_"   + IntegerToString(MagicNumber); }
 string GV_ARM()           { return "EA_ARM_"  + IntegerToString(MagicNumber); }
 string GV_BLOCK()         { return "EA_BLOCK_" + IntegerToString(MagicNumber); }
+string GV_CCILATCH()      { return "EA_CCILATCH_" + IntegerToString(MagicNumber); }
 
 // +------------------------------------------------------------------+
 // STATE FILE PERSISTENCE
@@ -634,6 +640,8 @@ void RestoreStateFromGlobalVariables()
       CCIArmedForExit = (GlobalVariableGet(GV_ARM()) > 0);
    if(GlobalVariableCheck(GV_BLOCK()))
       BlockedDir = (int)GlobalVariableGet(GV_BLOCK());
+   if(GlobalVariableCheck(GV_CCILATCH()))
+      CCILatchedDir = (int)GlobalVariableGet(GV_CCILATCH());
 
    if(tradesFound)
       Print("EA: Restart detected with open trades - state restored.");
@@ -644,7 +652,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI(+-100 threshold)+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI reversal, 4-brick SL/TP, post-TP1 SL=live tick, SLReEntryMode=", SLReEntryMode, " | AI temporarily OFF ===");
+   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI(+-100 latched trigger)+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI reversal, 4-brick SL/TP, post-TP1 SL=live tick, SLReEntryMode=", SLReEntryMode, " | AI temporarily OFF ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -738,6 +746,7 @@ void OnDeinit(const int reason)
    GlobalVariableSet(GV_T1(),  T1_WasOpen         ? 1.0 : 0.0);
    GlobalVariableSet(GV_ARM(), CCIArmedForExit     ? 1.0 : 0.0);
    GlobalVariableSet(GV_BLOCK(), (double)BlockedDir);
+   GlobalVariableSet(GV_CCILATCH(), (double)CCILatchedDir);
 
    // Re-save all ticket SL/TP/BE values as a safety net
    // VirtualStore already saves these on open and update,
@@ -813,21 +822,33 @@ double GetCCI_Value(int shift)
 }
 
 // CCI_Dir(): the ONE place that turns a raw GetCCI_Value() reading into a
-// +1/-1/0 direction, everywhere in this file. Per request: CCI at or
-// below -100 = buy side, CCI at or above +100 = sell side -- a wide
-// neutral zone between -100 and +100 gives no direction at all (0),
-// same handling as EMPTY_VALUE. Used as the third voter alongside
-// RC96_Dir() and brick direction for ENTRY, and alone (with brick) to
-// detect the arm/trigger sequence for the EXIT -- RC96 is not part of
-// the exit. Everything downstream of this function (entry's three-way
-// agreement, the exit's arm/trigger logic) is unchanged; only this
-// threshold is.
+// +1/-1/0 direction, everywhere in this file. -100/+100 are TRIGGER
+// LEVELS, not a "must currently be past this" requirement: the moment
+// CCI reaches <= -100 it LATCHES the buy side; the moment it reaches
+// >= +100 it LATCHES the sell side. That latched direction then holds
+// -- including while CCI sits in the neutral zone in between, where it
+// would otherwise give no reading at all -- until the OPPOSITE trigger
+// level is reached. CCILatchedDir carries this state (0 = no crossover
+// has ever happened yet), persisted so it survives a restart. Used as
+// the third voter alongside RC96_Dir() and brick direction for ENTRY,
+// and alone (with brick) to detect the arm/trigger sequence for the
+// EXIT -- RC96 is not part of the exit. Everything downstream of this
+// function (entry's three-way agreement, the exit's arm/trigger logic)
+// is unchanged; only this threshold/latching is.
 int CCI_Dir(double cci)
 {
-   if(cci == EMPTY_VALUE) return 0;
-   if(cci <= -100) return  1; // CCI at or below -100 -> buy side
-   if(cci >=  100) return -1; // CCI at or above +100 -> sell side
-   return 0;
+   if(cci == EMPTY_VALUE) return CCILatchedDir;
+   if(cci <= -100 && CCILatchedDir != 1)
+   {
+      CCILatchedDir = 1;
+      GlobalVariableSet(GV_CCILATCH(), 1.0);
+   }
+   else if(cci >= 100 && CCILatchedDir != -1)
+   {
+      CCILatchedDir = -1;
+      GlobalVariableSet(GV_CCILATCH(), -1.0);
+   }
+   return CCILatchedDir;
 }
 
 // GetJerk_Value(): reads the Jerk Indicator's confirmed signal buffer via
