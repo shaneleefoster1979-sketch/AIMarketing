@@ -190,7 +190,7 @@ input int    Jerk_LPD_Period        = 5;    // must match the real Jerk Indicato
 input int    Jerk_Buffer            = 5;    // confirmed buffer index -- the only colored (DeepSkyBlue) line
 input double Jerk_ClampMax          = 25.0; // raw value is clamped to +-this before use, matching the indicator's own fixed scale
 input bool   AllowNewEntries       = true;  // Uncheck to pause entries after manual close
-input bool   SLReverseMode         = true;  // If true (default): the moment SL closes a batch, for ANY reason, immediately open a fresh batch in the OPPOSITE direction. False disables this entirely.
+input bool   SLReEntryMode         = true;  // If true (default): the moment SL closes a batch, for ANY reason, immediately open a fresh batch in the SAME direction as the original entry. False disables this entirely.
 input bool   BypassRenkoResetGate   = false; // TESTER ONLY: skip the Renko-reset unlock handshake (leave false for live)
 input int    RenkoResetTimeoutSeconds = 60; // Auto-unlock entries if Renko Reset script hasn't run within this many seconds
 input double MaxLotsPerTrade       = 50.0;  // Broker max lot size per trade
@@ -233,18 +233,18 @@ bool CCIArmedForExit    = false;
 // it survives a restart.
 int  BlockedDir         = 0;
 
-// SL Reverse Mode (SLReverseMode input): once an SL closes a batch, for
+// SL Re-Entry Mode (SLReEntryMode input): once an SL closes a batch, for
 // ANY reason (pre-breakeven brick-count, post-breakeven live-tick, or
-// the chart-not-settled price fallback), the OPPOSITE direction is
+// the chart-not-settled price fallback), that SAME direction is
 // remembered here and a fresh batch opens in it on the very next pass
 // through the entry checks -- unconditionally, skipping the normal
-// CCI/RC96/Jerk/brick checks, since this is a mechanical stop-and-
-// reverse reaction, not a fresh independent signal. 0 = nothing
-// pending. Cleared (along with BlockedDir) the instant ANY new batch
-// opens in OpenAll(). Not persisted -- this fires within the same
-// OnTick() pass the SL hit in (or the next one, if some gate briefly
-// blocks it), so there is no meaningful restart window to protect.
-int PendingReverseDir = 0;
+// CCI/RC96/Jerk/brick checks, since this is a mechanical retry of the
+// same trade, not a fresh independent signal. 0 = nothing pending.
+// Cleared (along with BlockedDir) the instant ANY new batch opens in
+// OpenAll(). Not persisted -- this fires within the same OnTick() pass
+// the SL hit in (or the next one, if some gate briefly blocks it), so
+// there is no meaningful restart window to protect.
+int PendingReEntryDir = 0;
 
 // knownTickets array tracks open trades for manual close detection
 
@@ -644,7 +644,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI reversal, 4-brick SL/TP, post-TP1 SL=live tick, SLReverseMode=", SLReverseMode, " | AI temporarily OFF ===");
+   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI reversal, 4-brick SL/TP, post-TP1 SL=live tick, SLReEntryMode=", SLReEntryMode, " | AI temporarily OFF ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -1277,10 +1277,10 @@ void OpenAll(int type, int slPoints, int &tpPoints[])
    // any number of unrelated SL/TP closes on the other side.
    BlockedDir = 0;
    // Any new batch opening -- whether from the normal entry check or
-   // SL Reverse Mode itself firing -- clears any pending reverse. Without
-   // this, a stale pending reverse from before some unrelated trade
-   // opened could fire later and open an unexpected position.
-   PendingReverseDir = 0;
+   // SL Re-Entry Mode itself firing -- clears any pending re-entry.
+   // Without this, a stale pending re-entry from before some unrelated
+   // trade opened could fire later and open an unexpected position.
+   PendingReEntryDir = 0;
    GlobalVariableSet(GV_T1(),  1.0);
    GlobalVariableSet(GV_BEF(), 0.0);
    GlobalVariableSet(GV_ARM(), 0.0);
@@ -1421,13 +1421,13 @@ void CheckVirtualSL()
       int    stoppedType = OrderType();
       if(OrderClose(ticket, OrderLots(), cp, Slippage))
       {
-         // SL Reverse Mode: remember the OPPOSITE of this batch's
-         // direction, no matter which of the three SL branches above
-         // triggered the close. The entry-check block in OnTick() opens
-         // a fresh, unconditional batch in that direction on its next
-         // pass. See PendingReverseDir's declaration comment.
-         if(SLReverseMode)
-            PendingReverseDir = (stoppedType == OP_BUY) ? -1 : 1;
+         // SL Re-Entry Mode: remember this SAME batch's direction, no
+         // matter which of the three SL branches above triggered the
+         // close. The entry-check block in OnTick() opens a fresh,
+         // unconditional batch in that same direction on its next pass.
+         // See PendingReEntryDir's declaration comment.
+         if(SLReEntryMode)
+            PendingReEntryDir = (stoppedType == OP_BUY) ? 1 : -1;
 
          if(BreakEvenTriggered)
          {
@@ -2049,27 +2049,27 @@ void OnTick()
             " trades=", CountTrades(), " allowNew=", AllowNewEntries);
    }
 
-   // --- SL REVERSE MODE (SLReverseMode input) ---
+   // --- SL RE-ENTRY MODE (SLReEntryMode input) ---
    // An SL closed a batch (any of the three SL branches, any reason) and
-   // PendingReverseDir is still set to the OPPOSITE of that batch's
-   // direction. Open a fresh batch in it immediately -- UNCONDITIONALLY,
-   // skipping CCI/RC96/Jerk/brick entirely, since this is a mechanical
-   // stop-and-reverse reaction, not a fresh signal. Always uses the
-   // fixed StopLossPoints/TP1-4 ladder (never the AI path) for the same
+   // PendingReEntryDir is still set to that SAME batch's direction. Open
+   // a fresh batch in it immediately -- UNCONDITIONALLY, skipping
+   // CCI/RC96/Jerk/brick entirely, since this is a mechanical retry of
+   // the same trade, not a fresh signal. Always uses the fixed
+   // StopLossPoints/TP1-4 ladder (never the AI path) for the same
    // reason. Subject to the same core safety gates as a normal entry
    // (ready, not mid-cycle-wait, flat, entries allowed) -- just not the
    // direction-confirmation ones.
-   if(SLReverseMode && PendingReverseDir != 0 &&
+   if(SLReEntryMode && PendingReEntryDir != 0 &&
       ReadyToTrade && !WaitingForNewCycle &&
       CountTrades() == 0 && AllowNewEntries)
    {
-      int revDir = PendingReverseDir;
-      Print("EA: SL Reverse Mode triggered -- opening ", (revDir == 1 ? "BUY" : "SELL"),
-            " (opposite of the stopped-out trade)");
-      int tpArrRev[4];
-      tpArrRev[0] = TP1; tpArrRev[1] = TP2; tpArrRev[2] = TP3; tpArrRev[3] = TP4;
-      if(revDir == 1) OpenAll(OP_BUY,  StopLossPoints, tpArrRev);
-      else             OpenAll(OP_SELL, StopLossPoints, tpArrRev);
+      int reDir = PendingReEntryDir;
+      Print("EA: SL Re-Entry Mode triggered -- reopening ", (reDir == 1 ? "BUY" : "SELL"),
+            " (same direction as the stopped-out trade)");
+      int tpArrRe[4];
+      tpArrRe[0] = TP1; tpArrRe[1] = TP2; tpArrRe[2] = TP3; tpArrRe[3] = TP4;
+      if(reDir == 1) OpenAll(OP_BUY,  StopLossPoints, tpArrRe);
+      else            OpenAll(OP_SELL, StopLossPoints, tpArrRe);
    }
 
    // --- ENTRY CHECK (RC96 + CCI + brick three-way agreement, Jerk gate,
