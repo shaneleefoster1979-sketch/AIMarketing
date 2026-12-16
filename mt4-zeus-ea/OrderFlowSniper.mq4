@@ -133,11 +133,22 @@ void DrawReversalMarker(int i, int newDir)
    ObjectSetString(0, name, OBJPROP_TOOLTIP, "Reversal Sniper (absorption) -> " + (newDir == 1 ? "BUY" : "SELL"));
 }
 
-void DrawPsychLevels(int startBar)
+void DrawPsychLevels()
 {
    if(!ShowPsychLevels) return;
+   // Scoped to the chart's VISIBLE range only -- not the whole loaded
+   // history -- otherwise a wide-range symbol like USDJPY stacks dozens
+   // of lines across years of price, which just looks like clutter.
+   // Old levels are cleared and redrawn every call so scrolling/zooming
+   // never accumulates stale lines from a previously-visible range.
+   ObjectsDeleteAll(0, OBJ_PREFIX + "Psych_");
+   int firstVisible = (int)ChartGetInteger(0, CHART_FIRST_VISIBLE_BAR);
+   int visibleCount  = (int)ChartGetInteger(0, CHART_WIDTH_IN_BARS);
+   int startBar = MathMin(firstVisible, Bars - 1);
+   int endBar   = MathMax(0, firstVisible - visibleCount);
+
    double hi = -1, lo = -1;
-   for(int i = startBar; i >= 0; i--)
+   for(int i = startBar; i >= endBar; i--)
    {
       if(High[i] > hi) hi = High[i];
       if(lo < 0 || Low[i] < lo) lo = Low[i];
@@ -226,7 +237,7 @@ int OnCalculate(const int rates_total,
       }
    }
 
-   DrawPsychLevels(MathMin(LookbackBars, bars - 1));
+   DrawPsychLevels();
 
    double lastAvgVol = AvgVolume(1, bars);
    double lastPressure = (lastAvgVol > 0) ? (double)Volume[1] / lastAvgVol : 0;
