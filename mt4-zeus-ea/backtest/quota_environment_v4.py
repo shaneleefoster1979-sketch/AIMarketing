@@ -32,9 +32,13 @@ from v3: ENTRY (flat, Zeus's gate fired) picks skip
 trigger/T4-reversal checks, so it can only exit earlier than the
 mechanical rules, never override the hard stop.
 
-Same disclosed simplifications as v2/v3: RC(16) stands in for
-RC_SecondaryPeriod=14 (no RC(14) dump exists), and virtual SL/TP are
-checked by price level rather than exact brick-count weighting.
+Updated to match the live EA's CURRENT defaults (after
+optimize_defaults.py's stability sweep): CCI threshold +-60 (was +-100)
+and RC_SecondaryPeriod=8 (was 14, itself approximated earlier by RC(16)
+since no RC(14) dump exists -- RC(8) is directly in the dump, so this is
+now an exact match, not a proxy). Virtual SL/TP are still checked by
+price level rather than exact brick-count weighting -- same disclosed
+simplification as v2/v3.
 """
 
 from __future__ import annotations
@@ -55,10 +59,10 @@ RENKO_FILE = RAW_DIR / "renko_ohlc_history.csv"
 RC_MULTI_PERIOD_FILE = RAW_DIR / "rc_history_multiperiod.csv"
 JERK_MULTI_PERIOD_FILE = RAW_DIR / "jerk_history_multiperiod.csv"
 
-RC_PROXY_PERIOD = 16
+RC_PROXY_PERIOD = 8  # matches the live EA's current RC_SecondaryPeriod exactly (updated by optimize_defaults.py's stability sweep, 14->8 via its own RC-period proxy reasoning) -- no longer a proxy, period 8 is directly in the multi-period dump
 CCI_PERIOD = 14
-CCI_BUY_THRESHOLD = -100.0
-CCI_SELL_THRESHOLD = 100.0
+CCI_BUY_THRESHOLD = -60.0   # matches the live EA's current CCI_BuyThreshold (updated by the same stability sweep, -100 -> -60)
+CCI_SELL_THRESHOLD = 60.0   # matches CCI_SellThreshold (100 -> 60)
 
 PIP_SIZE_USDJPY = 0.01
 CONTRACT_SIZE = 100_000
