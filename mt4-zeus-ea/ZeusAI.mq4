@@ -184,6 +184,7 @@ input double CCI_BuyThreshold       = -100; // CCI at or below this level trigge
 input double CCI_SellThreshold      = 100;  // CCI at or above this level triggers the sell side.
 input bool   UseRC96Filter         = true;  // Gate (not a direction source): require RC(RC_SecondaryPeriod) to AGREE with the CCI+brick entry direction before entry is permitted -- the OVERALL TREND filter. Entry-only -- NOT part of the exit.
 input int    RC_SecondaryPeriod    = 14;    // the only RC period left in this file -- used solely as the UseRC96Filter overall-trend confirmation -- manually optimized down from 96 to 14
+input bool   UseCCISoftRelatch     = true;  // If true: the moment brick direction AND RC(RC_SecondaryPeriod) already agree on a NEW direction, and CCI's raw (unlatched) sign also agrees, CCI_Dir()'s latch is relatched to that direction immediately -- even though CCI hasn't round-tripped through the opposite CCI_BuyThreshold/CCI_SellThreshold extreme yet. Fixes missed entries where price/brick/RC had already moved on but CCI's latch was still stuck on a stale earlier spike. False restores the old behavior (latch only ever changes on a full extreme touch).
 input bool   UseJerkFilter         = true;  // Gate (not a direction source): require Jerk to AGREE with the CCI+brick entry direction (Jerk>0=buy, Jerk<0=sell -- normal/momentum sign) before entry is permitted. Entry-only -- NOT part of the exit.
 input string Jerk_IndicatorName    = "Jerk Indicator"; // exact name iCustom() loads by -- include a subfolder prefix (e.g. "Market\\Jerk Indicator") if it's not directly in MQL4/Indicators
 input int    Jerk_PolarityCriterion = 0;    // confirmed via Jerk_Probe.mq4: matches "Signal Polarity Criterion" = Jerk_Acceleration
@@ -662,7 +663,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-16 | Entry=RC96+CCI(latched trigger, Buy<=", CCI_BuyThreshold, " Sell>=", CCI_SellThreshold, ")+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI(live)+brick reversal, 4-brick SL/TP, post-TP1 SL=live tick, ReEntryMode=", ReEntryMode, " | AI temporarily OFF ===");
+   Print("=== ZEUS AI BUILD 2026-12-17 | Entry=RC96+CCI(latched trigger, Buy<=", CCI_BuyThreshold, " Sell>=", CCI_SellThreshold, ", SoftRelatch=", UseCCISoftRelatch, ")+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI(live)+brick reversal, 2-brick SL/TP, post-TP1 SL=live tick, ReEntryMode=", ReEntryMode, " | AI temporarily OFF ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -879,6 +880,45 @@ int CCI_LiveDir(double cci)
    if(cci <= CCI_BuyThreshold) return  1;
    if(cci >= CCI_SellThreshold) return -1;
    return 0;
+}
+
+// CCI_TrySoftRelatch() (UseCCISoftRelatch): CCI_Dir()'s latch normally
+// only changes when CCI fully round-trips to the OPPOSITE extreme
+// (CCI_BuyThreshold/CCI_SellThreshold) -- by design, see CCI_Dir()'s own
+// comment. That is a strong filter: if brick direction and RC(
+// RC_SecondaryPeriod) have ALREADY flipped to confirm a new trend, but
+// CCI itself hasn't touched the new side's extreme since its last spike
+// to the OLD side, the latch stays stuck on the old (now stale)
+// direction and blocks the new, genuinely-confirmed entry -- missed
+// trades where price had already moved on.
+//
+// This relatches CCI's direction the moment brick and RC already AGREE
+// with each other on a direction, AND CCI's own raw, unlatched sign
+// (just above/below zero -- not a full extreme touch) agrees too. That
+// is a much softer bar than CCI_Dir()'s own extreme-touch requirement,
+// used only to UNSTICK a stale latch once two independent confirmations
+// already point the same way -- it still requires genuine CCI agreement
+// in sign, not just brick+RC alone overriding CCI entirely. A no-op
+// once the latch already matches (nothing to relatch), and a no-op
+// whenever brick and RC disagree with each other (no new trend is
+// actually confirmed yet). Called once per closed brick, before the
+// entry check and the CCI arm/trigger exit both read CCI_Dir(), so
+// either can benefit from the fresher state the same bar it changes.
+void CCI_TrySoftRelatch(double cci, int brickDir, int rcDir)
+{
+   if(!UseCCISoftRelatch) return;
+   if(cci == EMPTY_VALUE) return;
+   if(brickDir == 0 || rcDir == 0 || brickDir != rcDir) return;
+   int cciSign = (cci > 0) ? 1 : (cci < 0) ? -1 : 0;
+   if(cciSign == 0 || cciSign != brickDir) return;
+   if(CCILatchedDir == brickDir) return;
+
+   int priorLatch = CCILatchedDir;
+   CCILatchedDir = brickDir;
+   GlobalVariableSet(GV_CCILATCH(), (double)CCILatchedDir);
+   Print("EA: CCI soft-relatch -- brick+RC(", RC_SecondaryPeriod, ") already agree on dir=", brickDir,
+         ", CCI's raw sign agrees too (cci=", DoubleToStr(cci,2), ") -- relatching from ", priorLatch,
+         " to ", CCILatchedDir, " without a full extreme touch");
 }
 
 // GetJerk_Value(): reads the Jerk Indicator's confirmed signal buffer via
@@ -1886,6 +1926,12 @@ void OnTick()
    // ================================================================
    bool newBar = IsNewBar();
    if(!newBar) return;
+
+   // --- CCI soft-relatch (UseCCISoftRelatch) -- see CCI_TrySoftRelatch()'s
+   // declaration comment. Runs first, before anything below reads
+   // CCI_Dir(), so a relatch this bar is already reflected everywhere
+   // else that reads it (entry check, CCI arm/trigger exit) this same bar.
+   CCI_TrySoftRelatch(GetCCI_Value(1), ClosedBrickDir(), RC96_Dir());
 
    // --- Zeus AI: one equity snapshot per closed brick, same cadence training used ---
    AI_SaveEquitySnapshot(Time[1], AccountEquity());
