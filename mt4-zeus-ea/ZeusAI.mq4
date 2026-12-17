@@ -169,10 +169,10 @@ int      aiEquityCount = 0;
 string   AI_EquityFile = "";      // built in OnInit(), same reason
 
 input double TotalRiskPercent      = 3.0;   // Total risk % per signal
-input int    StopLossPoints        = 400;   // SL in points (400 = 40 pips = 2 bricks on a 3-digit broker) -- manually optimized back down from 4 bricks to 2, per the user's own Strategy Tester optimization pass
-input int    TP1                   = 400;   // T1 TP in points (2 bricks, same 1x-of-SL ratio)
-input int    TP2                   = 800;   // T2 TP in points (4 bricks, same 2x-of-SL ratio)
-input int    TP3                   = 1200;  // T3 TP in points (6 bricks, same 3x-of-SL ratio)
+input int    StopLossPoints        = 300;   // SL in points (300 = 30 pips = 1.5 bricks on a 3-digit broker) -- scaled to 0.75x the user's own 40-pip default per optimize_defaults.py's stability sweep: paired with CCI +-60/RC(8)/soft-relatch-off above, this scale was the strongest candidate on held-out lockbox data of EVERYTHING tried this session, including a from-scratch DQN retrain (quota_environment_v4.py) -- better ending equity AND lower drawdown than both the 1.0x-scale defaults and the learned AI policy.
+input int    TP1                   = 300;   // T1 TP in points (1.5 bricks, same 1x-of-SL ratio)
+input int    TP2                   = 600;   // T2 TP in points (3 bricks, same 2x-of-SL ratio)
+input int    TP3                   = 900;   // T3 TP in points (4.5 bricks, same 3x-of-SL ratio)
 input int    TP4                   = 0;     // T4 TP (0 = no TP, runner) -- unchanged, still uncapped
 input int    BrickSizePoints       = 200;   // 20-pip bricks on a 3-digit broker = 200 points. TP triggers on BRICK COUNT (tpPoints/BrickSizePoints FAVORABLE bricks closed since entry -- only bricks printing in the trade's own direction count, a pullback brick against the position does not), not price. SL (pre-breakeven) triggers the same way on ADVERSE bricks, but WEIGHTED: see SLBricksFromPoints() -- the first adverse brick is always a Renko reversal brick (2x the normal brick distance), so fewer adverse bricks are needed than the naive tpPoints/BrickSizePoints count.
 input bool   Trade1Enabled         = true;
@@ -663,7 +663,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-17 | Entry=RC96+CCI(latched trigger, Buy<=", CCI_BuyThreshold, " Sell>=", CCI_SellThreshold, ", SoftRelatch=", UseCCISoftRelatch, ")+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI(live)+brick reversal, 2-brick SL/TP, post-TP1 SL=live tick, ReEntryMode=", ReEntryMode, " | AI temporarily OFF ===");
+   Print("=== ZEUS AI BUILD 2026-12-17 | Entry=RC96+CCI(latched trigger, Buy<=", CCI_BuyThreshold, " Sell>=", CCI_SellThreshold, ", SoftRelatch=", UseCCISoftRelatch, ")+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI(live)+brick reversal, 1.5-brick SL/TP, post-TP1 SL=live tick, ReEntryMode=", ReEntryMode, " | AI temporarily OFF ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
