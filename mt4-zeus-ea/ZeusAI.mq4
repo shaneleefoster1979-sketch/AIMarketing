@@ -169,10 +169,10 @@ int      aiEquityCount = 0;
 string   AI_EquityFile = "";      // built in OnInit(), same reason
 
 input double TotalRiskPercent      = 3.0;   // Total risk % per signal
-input int    StopLossPoints        = 800;   // SL in points (800 = 80 pips = 4 bricks on a 3-digit broker) -- widened from 3 bricks to 4, per the backtested 4-brick SL/TP improvement (rc96_brick_4bricksl_3yr_test.py / jerk_gate_only_4bricksl_3yr_test.py)
-input int    TP1                   = 800;   // T1 TP in points (4 bricks, same 1x-of-SL ratio)
-input int    TP2                   = 1600;  // T2 TP in points (8 bricks, same 2x-of-SL ratio)
-input int    TP3                   = 2400;  // T3 TP in points (12 bricks, same 3x-of-SL ratio)
+input int    StopLossPoints        = 400;   // SL in points (400 = 40 pips = 2 bricks on a 3-digit broker) -- manually optimized back down from 4 bricks to 2, per the user's own Strategy Tester optimization pass
+input int    TP1                   = 400;   // T1 TP in points (2 bricks, same 1x-of-SL ratio)
+input int    TP2                   = 800;   // T2 TP in points (4 bricks, same 2x-of-SL ratio)
+input int    TP3                   = 1200;  // T3 TP in points (6 bricks, same 3x-of-SL ratio)
 input int    TP4                   = 0;     // T4 TP (0 = no TP, runner) -- unchanged, still uncapped
 input int    BrickSizePoints       = 200;   // 20-pip bricks on a 3-digit broker = 200 points. TP triggers on BRICK COUNT (tpPoints/BrickSizePoints FAVORABLE bricks closed since entry -- only bricks printing in the trade's own direction count, a pullback brick against the position does not), not price. SL (pre-breakeven) triggers the same way on ADVERSE bricks, but WEIGHTED: see SLBricksFromPoints() -- the first adverse brick is always a Renko reversal brick (2x the normal brick distance), so fewer adverse bricks are needed than the naive tpPoints/BrickSizePoints count.
 input bool   Trade1Enabled         = true;
@@ -183,7 +183,7 @@ input int    CCI_Period            = 14;    // standard CCI period. CCI is now t
 input double CCI_BuyThreshold       = -100; // CCI at or below this level triggers the buy side (CCI_Dir()'s latch, and CCI_LiveDir()'s instantaneous check for T4's exit).
 input double CCI_SellThreshold      = 100;  // CCI at or above this level triggers the sell side.
 input bool   UseRC96Filter         = true;  // Gate (not a direction source): require RC(RC_SecondaryPeriod) to AGREE with the CCI+brick entry direction before entry is permitted -- the OVERALL TREND filter. Entry-only -- NOT part of the exit.
-input int    RC_SecondaryPeriod    = 96;    // the only RC period left in this file -- used solely as the UseRC96Filter overall-trend confirmation
+input int    RC_SecondaryPeriod    = 14;    // the only RC period left in this file -- used solely as the UseRC96Filter overall-trend confirmation -- manually optimized down from 96 to 14
 input bool   UseJerkFilter         = true;  // Gate (not a direction source): require Jerk to AGREE with the CCI+brick entry direction (Jerk>0=buy, Jerk<0=sell -- normal/momentum sign) before entry is permitted. Entry-only -- NOT part of the exit.
 input string Jerk_IndicatorName    = "Jerk Indicator"; // exact name iCustom() loads by -- include a subfolder prefix (e.g. "Market\\Jerk Indicator") if it's not directly in MQL4/Indicators
 input int    Jerk_PolarityCriterion = 0;    // confirmed via Jerk_Probe.mq4: matches "Signal Polarity Criterion" = Jerk_Acceleration
