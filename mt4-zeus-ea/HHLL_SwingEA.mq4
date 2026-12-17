@@ -2,18 +2,22 @@
 // |   HHLL Swing EA                                                   |
 // |   Standalone Strategy Tester EA testing ONE signal in isolation:  |
 // |   swing-structure confirmation via the same fractal detection      |
-// |   MarketStructureHHLL.mq4 draws on the chart. No CCI, no RC96, no  |
-// |   Jerk -- purely price-structure based, "very simple" per request. |
+// |   MarketStructureHHLL.mq4 draws on the chart. No RC96, no Jerk --   |
+// |   just the swing signal plus one CCI gate (see ENTRY below).       |
 // |                                                                  |
 // |   ENTRY: the moment a swing low is confirmed as an HL (higher low |
-// |   than the previous confirmed swing low) -> BUY. The moment a      |
-// |   swing high is confirmed as an LH (lower high than the previous  |
-// |   confirmed swing high) -> SELL. Only when flat. Confirmation      |
-// |   necessarily lags by SwingLookback bars, same as the indicator -- |
-// |   not a bug, inherent to this kind of swing detection. Keep        |
-// |   SwingLookback matched to whatever you have MarketStructureHHLL   |
-// |   set to if you want the EA's entries to line up with what you    |
-// |   see drawn on the chart.                                          |
+// |   than the previous confirmed swing low) -> BUY, but ONLY if CCI   |
+// |   is currently < CCI_MidLevel (UseCCIFilter). The moment a swing   |
+// |   high is confirmed as an LH (lower high than the previous          |
+// |   confirmed swing high) -> SELL, but only if CCI is currently >     |
+// |   CCI_MidLevel. CCI is a GATE here, not a direction source -- the   |
+// |   swing signal alone decides direction; CCI can only veto an open,  |
+// |   never override it. Only when flat. Confirmation necessarily      |
+// |   lags by SwingLookback bars, same as the indicator -- not a bug,   |
+// |   inherent to this kind of swing detection. Keep SwingLookback      |
+// |   matched to whatever you have MarketStructureHHLL set to if you   |
+// |   want the EA's entries to line up with what you see drawn on the  |
+// |   chart.                                                            |
 // |                                                                  |
 // |   EXIT: the live EA's default SL/TP setup, unchanged -- 80-pip SL, |
 // |   80/160/240-pip TP ladder on T1-T3 (T4 uncapped runner),          |
@@ -44,6 +48,9 @@ input int    T2_Weight          = 25;
 input int    T3_Weight          = 25;
 input int    T4_Weight          = 30;
 input int    SwingLookback      = 5;      // bars required on EACH side to confirm a swing -- match MarketStructureHHLL.mq4's own setting if you want the EA's entries to line up with the chart labels
+input bool   UseCCIFilter       = true;   // Gate on top of the swing signal (not a direction source): an HL only opens a buy if CCI < CCI_MidLevel; an LH only opens a sell if CCI > CCI_MidLevel. Does NOT gate the reversal close -- a swing flip still closes the opposing side even if CCI disagrees, it just won't open the new side until CCI agrees too.
+input int    CCI_Period         = 14;
+input double CCI_MidLevel       = 50.0;
 input bool   AllowNewEntries    = true;
 input double MaxLotsPerTrade    = 50.0;
 input int    Slippage           = 3;
@@ -65,6 +72,12 @@ int    vDir[];
 int    vCount = 0;
 
 // +------------------------------------------------------------------+
+// Native MT4 built-in CCI -- no custom indicator file needed.
+double GetCCI_Value(int shift)
+{
+   return iCCI(NULL, 0, CCI_Period, PRICE_TYPICAL, shift);
+}
+
 bool IsSwingHigh(int shift, int lookback)
 {
    int bars = Bars;
@@ -111,6 +124,7 @@ int OnInit()
    }
 
    Print("=== HHLL Swing EA initialized | SwingLookback=", SwingLookback,
+         " | UseCCIFilter=", UseCCIFilter, " CCI_MidLevel=", CCI_MidLevel,
          " | SL=", StopLossPoints, "pts TP1-3=", TP1, "/", TP2, "/", TP3, " T4=runner ===");
    return(INIT_SUCCEEDED);
 }
@@ -364,7 +378,14 @@ void OnTick()
 
    if(!AllowNewEntries) return;
 
+   double cciNow = GetCCI_Value(1);
+   bool cciAllowsBuy  = !UseCCIFilter || cciNow < CCI_MidLevel;
+   bool cciAllowsSell = !UseCCIFilter || cciNow > CCI_MidLevel;
+
    // Shared reversal exit + entry, LH (sell signal) first, then HL (buy signal).
+   // CCI gates the OPEN only -- a swing flip still closes the opposing
+   // side even if CCI disagrees; it just won't open the new side until
+   // CCI agrees too (the account can sit flat waiting for that).
    if(newLH)
    {
       n = CollectOpenTickets(tickets);
@@ -374,7 +395,7 @@ void OnTick()
          if(OrderType() == OP_BUY) CloseAllOpen(); // reverse out of a long
       }
       n = CollectOpenTickets(tickets);
-      if(n == 0) OpenAll(-1, closePx);
+      if(n == 0 && cciAllowsSell) OpenAll(-1, closePx);
    }
 
    if(newHL)
@@ -386,6 +407,6 @@ void OnTick()
          if(OrderType() == OP_SELL) CloseAllOpen(); // reverse out of a short
       }
       n = CollectOpenTickets(tickets);
-      if(n == 0) OpenAll(1, closePx);
+      if(n == 0 && cciAllowsBuy) OpenAll(1, closePx);
    }
 }
