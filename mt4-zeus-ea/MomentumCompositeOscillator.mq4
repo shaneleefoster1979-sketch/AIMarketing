@@ -16,24 +16,24 @@
 // |   Works the same on Renko bricks as on a time chart -- nothing     |
 // |   here depends on volume or regular time spacing.                  |
 // |                                                                  |
-// |   TWO COSMETIC FEATURES FROM THE ORIGINAL ARE NOT PORTED (both     |
-// |   purely visual, no effect on the signal itself): the subwindow    |
-// |   background regime-shading, and recoloring the main chart's own   |
-// |   candles. Both are possible to add as a follow-up if wanted.      |
+// |   THREE COSMETIC FEATURES FROM THE ORIGINAL ARE NOT PORTED (none   |
+// |   affect the signal itself): the subwindow background regime-      |
+// |   shading, recoloring the main chart's own candles, and the         |
+// |   histogram's 4-way color coding (it's a single color here --       |
+// |   DRAW_COLOR_HISTOGRAM/INDICATOR_COLOR_INDEX aren't available on    |
+// |   every MT4 build, so this stays compile-compatible everywhere).   |
+// |   All three are possible to add back if your build supports them.  |
 // +------------------------------------------------------------------+
 #property copyright "Momentum Composite Oscillator"
 #property strict
 #property indicator_separate_window
-#property indicator_buffers 4
+#property indicator_buffers 3
 #property indicator_color1 clrSilver     // Composite line
 #property indicator_color2 clrYellow     // Signal line
-#property indicator_color3 clrLime       // Histogram: rising & >=0
-#property indicator_color4 clrGreen      // Histogram: >=0, not rising
-#property indicator_color5 clrRed        // Histogram: falling & <0
-#property indicator_color6 clrOrange     // Histogram: <0, not falling
+#property indicator_color3 clrDodgerBlue // Histogram (single color -- DRAW_COLOR_HISTOGRAM isn't available on all MT4 builds, so this stays plain for compile compatibility)
 #property indicator_width1 2
 #property indicator_width2 1
-#property indicator_width3 3
+#property indicator_width3 2
 #property indicator_minimum 0
 #property indicator_maximum 100
 
@@ -73,7 +73,7 @@ input bool   ShowSignalMarkers   = true;
 input bool   ShowExhaustionMarkers = true;
 input int    LookbackBars        = 3000;
 
-double CompositeBuf[], SignalBuf[], HistBuf[], HistColorBuf[];
+double CompositeBuf[], SignalBuf[], HistBuf[];
 double MacdLineArr[], RocRawArr[], CompositeRawArr[], SignalAdaptiveArr[];
 double BarsSinceCrossUpArr[], BarsSinceCrossDownArr[];
 
@@ -82,11 +82,9 @@ string gShortName = "MCO";
 
 int OnInit()
 {
-   SetIndexBuffer(0, CompositeBuf);                 SetIndexStyle(0, DRAW_LINE, STYLE_SOLID, 2);
-   SetIndexBuffer(1, SignalBuf);                     SetIndexStyle(1, DRAW_LINE, STYLE_SOLID, 1);
-   SetIndexBuffer(2, HistBuf, INDICATOR_DATA);
-   SetIndexBuffer(3, HistColorBuf, INDICATOR_COLOR_INDEX);
-   SetIndexStyle(2, DRAW_COLOR_HISTOGRAM, STYLE_SOLID, 3);
+   SetIndexBuffer(0, CompositeBuf); SetIndexStyle(0, DRAW_LINE, STYLE_SOLID, 2);
+   SetIndexBuffer(1, SignalBuf);    SetIndexStyle(1, DRAW_LINE, STYLE_SOLID, 1);
+   SetIndexBuffer(2, HistBuf);      SetIndexStyle(2, DRAW_HISTOGRAM, STYLE_SOLID, 2);
 
    IndicatorShortName(gShortName);
    SetLevelValue(0, UpperBand);
@@ -230,14 +228,6 @@ int OnCalculate(const int rates_total,
 
       SignalBuf[i] = UseAdaptiveSignal ? SignalAdaptiveArr[i] : signalFixed;
       HistBuf[i] = CompositeBuf[i] - SignalBuf[i];
-
-      // Matches the original's 4-way histColor: lime (rising, >=0),
-      // green (>=0, not rising), red (falling, <0), orange (<0, not falling).
-      double histPrev = hasOlder ? HistBuf[i + 1] : HistBuf[i];
-      if(HistBuf[i] >= 0)
-         HistColorBuf[i] = (HistBuf[i] > histPrev) ? 0 : 1;
-      else
-         HistColorBuf[i] = (HistBuf[i] < histPrev) ? 2 : 3;
 
       if(!hasOlder) { BarsSinceCrossUpArr[i] = 1000000; BarsSinceCrossDownArr[i] = 1000000; continue; }
 
