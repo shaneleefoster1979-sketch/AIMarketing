@@ -5,6 +5,15 @@
 // +------------------------------------------------------------------+
 void LogTrades()
 {
+   // Strategy Tester only -- the desktop tracker app this feeds is a
+   // LIVE-trading companion, nothing reads this file during a backtest.
+   // Without this, every closed brick rescanned the EA's ENTIRE closed-
+   // order history (OrdersHistoryTotal(), unbounded, growing all
+   // backtest long) and rewrote the whole JSON file from scratch --
+   // tens of thousands of times over a long backtest, an O(n^2) cost
+   // that compounds the more trades/history there are, and the more
+   // backtests run in one session without the terminal restarting.
+   if(IsTesting()) return;
    if(!EnableTradeLog) return;
 
    int fh = FileOpen(LogFileName, FILE_WRITE|FILE_TXT|FILE_COMMON);
@@ -1934,7 +1943,16 @@ void OnTick()
    CCI_TrySoftRelatch(GetCCI_Value(1), ClosedBrickDir(), RC96_Dir());
 
    // --- Zeus AI: one equity snapshot per closed brick, same cadence training used ---
-   AI_SaveEquitySnapshot(Time[1], AccountEquity());
+   // Only needed when UseZeusAI is actually on (AI_Decide()'s trailing-
+   // return "pace" feature is the only consumer of this history) -- it
+   // was running unconditionally before, including every Strategy
+   // Tester run regardless of UseZeusAI, needlessly growing/rewriting
+   // this file. Past AI_MAX_EQUITY_HISTORY snapshots, EVERY call also
+   // does a full array shift + full file rewrite (see
+   // AI_SaveEquitySnapshot()'s own comment) -- a real, compounding cost
+   // across a long backtest or many repeated runs that was never
+   // actually buying anything while AI was off.
+   if(UseZeusAI) AI_SaveEquitySnapshot(Time[1], AccountEquity());
 
    // --- Break-even ---
    CheckBreakEven();
