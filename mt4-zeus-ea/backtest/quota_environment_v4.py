@@ -74,12 +74,14 @@ QUOTA_WINDOW_DAYS = 30
 QUOTA_TARGET = 0.10
 SKIP_PENALTY_ALPHA = 1.0
 
-# Base = the user's current optimized defaults (ZeusAI.mq4: SL=400,
-# TP1/2/3=400/800/1200 points = 40/40/80/120 pips). The agent dials a
-# single scale factor up or down from this, preserving the 1x/2x/3x-of-SL
-# TP ratio -- this IS "deviation from the current settings."
-BASE_SL_PIPS = 40.0
-BASE_TP_PIPS = [40.0, 80.0, 120.0, None]
+# Base = the user's CURRENT live defaults (ZeusAI.mq4: SL=300,
+# TP1/2/3=300/600/900 points = 30/30/60/90 pips -- the stability sweep's
+# 0.75x-scale winner, applied after this constant was first set to the
+# old 40-pip default). The agent dials a single scale factor up or down
+# from this, preserving the 1x/2x/3x-of-SL TP ratio -- this IS
+# "deviation from the current settings."
+BASE_SL_PIPS = 30.0
+BASE_TP_PIPS = [30.0, 60.0, 90.0, None]
 SCALE_CHOICES = [0.5, 0.75, 1.0, 1.25, 1.5]
 
 N_ENTRY_ACTIONS = 1 + len(SCALE_CHOICES)   # 0=skip, 1..5=scale choices
