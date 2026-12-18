@@ -193,7 +193,7 @@ input int    Jerk_LPD_Period        = 5;    // must match the real Jerk Indicato
 input int    Jerk_Buffer            = 5;    // confirmed buffer index -- the only colored (DeepSkyBlue) line
 input double Jerk_ClampMax          = 25.0; // raw value is clamped to +-this before use, matching the indicator's own fixed scale
 input bool   AllowNewEntries       = true;  // Uncheck to pause entries after manual close
-input bool   ReEntryMode           = true;  // If true (default): after SL closes a batch for ANY reason, remember that direction+entry price. Re-entry only fires once CCI has genuinely reached back to the SAME direction's own threshold (CCI_BuyThreshold for a buy, CCI_SellThreshold for a sell -- a live check, not the sticky latch) -- that ARMS it -- AND THEN a closed brick's price closes back at the original entry level. No RC/Jerk/brick vote either way; this is a gated mechanical retry of the stopped-out setup, not a fresh independent signal. False disables this entirely.
+input bool   ReEntryMode           = true;  // If true (default): after SL closes a batch for ANY reason, reopen the SAME direction, unconditionally (no CCI/RC96/Jerk/brick check), the moment a closed brick's price comes back to that batch's original entry price. False disables this entirely.
 input bool   BypassRenkoResetGate   = false; // TESTER ONLY: skip the Renko-reset unlock handshake (leave false for live)
 input int    RenkoResetTimeoutSeconds = 60; // Auto-unlock entries if Renko Reset script hasn't run within this many seconds
 input double MaxLotsPerTrade       = 50.0;  // Broker max lot size per trade
@@ -239,20 +239,16 @@ int  BlockedDir         = 0;
 // Re-Entry Mode (ReEntryMode input): once an SL closes a batch, for ANY
 // reason (pre-breakeven brick-count, post-breakeven live-tick, or the
 // chart-not-settled price fallback), the direction and original entry
-// price of that batch are remembered here, and ReEntryCCIArmed starts
-// false. CCI must then genuinely reach back to that SAME direction's
-// own threshold (a LIVE check -- CCI_LiveDir()==ReEntryDirection, NOT
-// the sticky CCI_Dir() latch, which would already agree almost all the
-// time and defeat the point) before ReEntryCCIArmed latches true. Only
-// once armed does the normal "closed brick's price returns to
-// ReEntryPrice" check get evaluated at all. 0 = nothing pending.
+// price of that batch are remembered here. The moment a closed brick's
+// price reaches back to ReEntryPrice, a fresh batch reopens in
+// ReEntryDirection -- unconditionally, skipping the normal CCI/RC96/
+// Jerk/brick entry checks entirely, since the whole point is "the same
+// setup, retried," not a fresh independent signal. 0 = nothing pending.
 // Cleared (along with BlockedDir) the instant ANY new batch opens in
 // OpenAll(), so a stale pending re-entry from before some unrelated
-// trade opened can never fire later. All three persisted so they
-// survive a restart.
+// trade opened can never fire later. Persisted so it survives a restart.
 int    ReEntryDirection = 0;
 double ReEntryPrice     = 0;
-bool   ReEntryCCIArmed  = false;
 
 // Latched CCI trigger direction -- see CCI_Dir()'s declaration comment.
 // 0 = no CCI_BuyThreshold/CCI_SellThreshold crossover has ever happened
@@ -333,7 +329,6 @@ string GV_BLOCK()         { return "EA_BLOCK_" + IntegerToString(MagicNumber); }
 string GV_CCILATCH()      { return "EA_CCILATCH_" + IntegerToString(MagicNumber); }
 string GV_REDIR()         { return "EA_REDIR_" + IntegerToString(MagicNumber); }
 string GV_REPRICE()       { return "EA_REPRICE_" + IntegerToString(MagicNumber); }
-string GV_REARMED()       { return "EA_REARMED_" + IntegerToString(MagicNumber); }
 
 // +------------------------------------------------------------------+
 // STATE FILE PERSISTENCE
@@ -658,8 +653,6 @@ void RestoreStateFromGlobalVariables()
       ReEntryDirection = (int)GlobalVariableGet(GV_REDIR());
    if(GlobalVariableCheck(GV_REPRICE()))
       ReEntryPrice = GlobalVariableGet(GV_REPRICE());
-   if(GlobalVariableCheck(GV_REARMED()))
-      ReEntryCCIArmed = (GlobalVariableGet(GV_REARMED()) > 0);
 
    if(tradesFound)
       Print("EA: Restart detected with open trades - state restored.");
@@ -670,7 +663,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-17 | Entry=RC96+CCI(latched trigger, Buy<=", CCI_BuyThreshold, " Sell>=", CCI_SellThreshold, ", SoftRelatch=", UseCCISoftRelatch, ")+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI(live)+brick reversal, 1.5-brick SL/TP, post-TP1 SL=live tick, ReEntryMode(CCI-gated)=", ReEntryMode, " | AI temporarily OFF ===");
+   Print("=== ZEUS AI BUILD 2026-12-17 | Entry=RC96+CCI(latched trigger, Buy<=", CCI_BuyThreshold, " Sell>=", CCI_SellThreshold, ", SoftRelatch=", UseCCISoftRelatch, ")+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI(live)+brick reversal, 1.5-brick SL/TP, post-TP1 SL=live tick, ReEntryMode=", ReEntryMode, " | AI temporarily OFF ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -767,7 +760,6 @@ void OnDeinit(const int reason)
    GlobalVariableSet(GV_CCILATCH(), (double)CCILatchedDir);
    GlobalVariableSet(GV_REDIR(), (double)ReEntryDirection);
    GlobalVariableSet(GV_REPRICE(), ReEntryPrice);
-   GlobalVariableSet(GV_REARMED(), ReEntryCCIArmed ? 1.0 : 0.0);
 
    // Re-save all ticket SL/TP/BE values as a safety net
    // VirtualStore already saves these on open and update,
@@ -1386,14 +1378,12 @@ void OpenAll(int type, int slPoints, int &tpPoints[])
    // opened could fire later and open an unexpected position.
    ReEntryDirection = 0;
    ReEntryPrice     = 0;
-   ReEntryCCIArmed  = false;
    GlobalVariableSet(GV_T1(),  1.0);
    GlobalVariableSet(GV_BEF(), 0.0);
    GlobalVariableSet(GV_ARM(), 0.0);
    GlobalVariableSet(GV_BLOCK(), 0.0);
    GlobalVariableSet(GV_REDIR(), 0.0);
    GlobalVariableSet(GV_REPRICE(), 0.0);
-   GlobalVariableSet(GV_REARMED(), 0.0);
 
    Print("EA: Opened ", (type == OP_BUY) ? "BUY" : "SELL",
          " x4 | Entry=", entry, " | CandleClose=", candleClose,
@@ -1533,21 +1523,16 @@ void CheckVirtualSL()
       {
          // Re-Entry Mode: remember this batch's direction and entry price,
          // no matter which of the three SL branches above triggered the
-         // close -- CCI must reach back to this direction's own threshold
-         // (live check, see ReEntryCCIArmed's declaration comment) before
-         // the price-return check below is even evaluated. Always starts
-         // DISARMED -- a fresh SL always needs a fresh CCI reconfirmation,
-         // even if CCI happens to already be sitting past the threshold
-         // right now (that would just be the OLD confirmation that let
-         // this trade open in the first place, not a new one).
+         // close -- the entry-check block in OnTick() opens a fresh,
+         // unconditional batch in that same direction once a closed
+         // brick's price comes back to this level. See ReEntryDirection's
+         // declaration comment.
          if(ReEntryMode)
          {
             ReEntryDirection = (stoppedType == OP_BUY) ? 1 : -1;
             ReEntryPrice     = stoppedEntry;
-            ReEntryCCIArmed  = false;
             GlobalVariableSet(GV_REDIR(), (double)ReEntryDirection);
             GlobalVariableSet(GV_REPRICE(), ReEntryPrice);
-            GlobalVariableSet(GV_REARMED(), 0.0);
          }
 
          if(BreakEvenTriggered)
@@ -2184,33 +2169,16 @@ void OnTick()
    }
 
    // --- RE-ENTRY MODE (ReEntryMode input) ---
-   // Stage 1, CCI ARM: an SL closed a batch and ReEntryDirection/
-   // ReEntryPrice are pending, still disarmed. The moment CCI genuinely
-   // reaches back to THIS direction's own threshold -- a LIVE check via
-   // CCI_LiveDir(), not CCI_Dir()'s sticky latch, which would already
-   // agree almost all the time and defeat the entire point -- this arms.
-   // Persisted so a restart mid-wait doesn't lose it.
-   if(ReEntryMode && ReEntryDirection != 0 && !ReEntryCCIArmed)
-   {
-      if(CCI_LiveDir(GetCCI_Value(1)) == ReEntryDirection)
-      {
-         ReEntryCCIArmed = true;
-         GlobalVariableSet(GV_REARMED(), 1.0);
-         Print("EA: Re-Entry Mode armed -- CCI reached back to the ",
-               (ReEntryDirection == 1 ? "buy (<=" : "sell (>="),
-               (ReEntryDirection == 1 ? CCI_BuyThreshold : CCI_SellThreshold),
-               ") threshold for the pending ", (ReEntryDirection == 1 ? "BUY" : "SELL"), " re-entry");
-      }
-   }
-
-   // Stage 2, PRICE TRIGGER: only evaluated once armed. The moment a
-   // closed brick's price comes back to the original entry price,
-   // reopen the SAME direction -- still no RC/Jerk/brick vote, since
-   // this is a mechanical retry of the same setup CCI has already
-   // reconfirmed, not a fresh independent signal. Always uses the fixed
-   // StopLossPoints/TP1-4 ladder (never the AI path) for the same
-   // reason. Subject to the same core safety gates as a normal entry.
-   if(ReEntryMode && ReEntryDirection != 0 && ReEntryCCIArmed &&
+   // An SL closed a batch (any of the three SL branches, any reason) and
+   // ReEntryDirection/ReEntryPrice are still pending. The moment a closed
+   // brick's price comes back to that batch's original entry price,
+   // reopen the SAME direction -- UNCONDITIONALLY, skipping CCI/RC96/
+   // Jerk/brick entirely, since this is a mechanical retry of the same
+   // setup, not a fresh signal. Always uses the fixed StopLossPoints/
+   // TP1-4 ladder (never the AI path) for the same reason. Subject to the
+   // same core safety gates as a normal entry (ready, not mid-cycle-wait,
+   // flat, entries allowed) -- just not the direction-confirmation ones.
+   if(ReEntryMode && ReEntryDirection != 0 &&
       ReadyToTrade && !WaitingForNewCycle &&
       CountTrades() == 0 && AllowNewEntries)
    {
@@ -2219,7 +2187,7 @@ void OnTick()
                      (ReEntryDirection == -1 && reClose <= ReEntryPrice);
       if(reHit)
       {
-         Print("EA: Re-Entry Mode triggered -- CCI-armed and price closed back at entry (",
+         Print("EA: Re-Entry Mode triggered -- price closed back at entry (",
                DoubleToStr(ReEntryPrice, Digits), ") -- reopening ",
                (ReEntryDirection == 1 ? "BUY" : "SELL"));
          int tpArrRe[4];
