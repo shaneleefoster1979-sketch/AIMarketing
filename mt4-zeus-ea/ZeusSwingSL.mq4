@@ -622,14 +622,23 @@ void RestoreStateFromGlobalVariables()
       if(savedBE == 0 && GlobalVariableCheck(GV_BE(ticket)))
          savedBE = GlobalVariableGet(GV_BE(ticket));
 
-      // Fallback: recalculate SL from open price if still unknown
+      // Fallback: recalculate SL from open price if still unknown. TEST
+      // BUILD: there's no fixed StopLossPoints here anymore (SL is
+      // computed per-trade from swing structure at entry time, not
+      // recoverable from a bare ticket after both the state file AND
+      // GlobalVariables are gone) -- falls back to the same fixed
+      // 2-brick last-resort distance ComputeStructuralSLTP() itself
+      // uses when no structure is available. Practically unreachable in
+      // Strategy Tester (no real restarts mid-run); only relevant for
+      // actual live use after a double state-loss.
       if(savedSL == 0)
       {
+         int fallbackSLPts = BrickSizePoints * 2;
          if(OrderType() == OP_BUY)
-            savedSL = NormalizeDouble(OrderOpenPrice() - StopLossPoints * Point, Digits);
+            savedSL = NormalizeDouble(OrderOpenPrice() - fallbackSLPts * Point, Digits);
          else
-            savedSL = NormalizeDouble(OrderOpenPrice() + StopLossPoints * Point, Digits);
-         Print("EA: VSL for ticket ", ticket, " recalculated from open price.");
+            savedSL = NormalizeDouble(OrderOpenPrice() + fallbackSLPts * Point, Digits);
+         Print("EA: VSL for ticket ", ticket, " recalculated from open price (fallback distance, original structural SL not recoverable).");
       }
 
       // Fallback: recalculate TP from leg label if still unknown.
