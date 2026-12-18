@@ -169,7 +169,6 @@ int      aiEquityCount = 0;
 string   AI_EquityFile = "";      // built in OnInit(), same reason
 
 input double TotalRiskPercent      = 3.0;   // Total risk % per signal
-input double MaxDrawdownPercent    = 25.0;  // HARD CIRCUIT BREAKER, independent of UseZeusAI (applies to the fixed-rule path too, since that's the default): once equity drawdown from this run's all-time peak reaches this %, every open position is force-closed immediately and all new entries (normal entry check, Re-Entry Mode) are blocked until equity recovers back under the threshold. Self-resuming, not a one-time trip.
 input int    StopLossPoints        = 300;   // SL in points (300 = 30 pips = 1.5 bricks on a 3-digit broker) -- scaled to 0.75x the user's own 40-pip default per optimize_defaults.py's stability sweep: paired with CCI +-60/RC(8)/soft-relatch-off above, this scale was the strongest candidate on held-out lockbox data of EVERYTHING tried this session, including a from-scratch DQN retrain (quota_environment_v4.py) -- better ending equity AND lower drawdown than both the 1.0x-scale defaults and the learned AI policy.
 input int    TP1                   = 300;   // T1 TP in points (1.5 bricks, same 1x-of-SL ratio)
 input int    TP2                   = 600;   // T2 TP in points (3 bricks, same 2x-of-SL ratio)
@@ -236,18 +235,6 @@ bool CCIArmedForExit    = false;
 // Set only inside the CCI ARM/TRIGGER + BRICK EXIT block. Persisted so
 // it survives a restart.
 int  BlockedDir         = 0;
-
-// MaxDrawdownPercent circuit breaker state. PeakEquity is this run's
-// all-time-high AccountEquity(), updated every tick (unconditional,
-// same cadence as the virtual SL/TP checks) so it captures true
-// intrabar peaks, not just candle-close snapshots. DrawdownCapActive is
-// recomputed from it every tick and gates BOTH force-closing open
-// positions and blocking new entries (normal entry check, Re-Entry
-// Mode) -- see CheckDrawdownCap()'s declaration comment. Persisted so
-// a restart mid-drawdown doesn't reset the peak and silently widen the
-// effective cap.
-double PeakEquity        = 0;
-bool   DrawdownCapActive = false;
 
 // Re-Entry Mode (ReEntryMode input): once an SL closes a batch, for ANY
 // reason (pre-breakeven brick-count, post-breakeven live-tick, or the
@@ -340,7 +327,6 @@ string GV_T1()            { return "EA_T1_"   + IntegerToString(MagicNumber); }
 string GV_ARM()           { return "EA_ARM_"  + IntegerToString(MagicNumber); }
 string GV_BLOCK()         { return "EA_BLOCK_" + IntegerToString(MagicNumber); }
 string GV_CCILATCH()      { return "EA_CCILATCH_" + IntegerToString(MagicNumber); }
-string GV_PEAKEQ()        { return "EA_PEAKEQ_" + IntegerToString(MagicNumber); }
 string GV_REDIR()         { return "EA_REDIR_" + IntegerToString(MagicNumber); }
 string GV_REPRICE()       { return "EA_REPRICE_" + IntegerToString(MagicNumber); }
 
@@ -663,8 +649,6 @@ void RestoreStateFromGlobalVariables()
       BlockedDir = (int)GlobalVariableGet(GV_BLOCK());
    if(GlobalVariableCheck(GV_CCILATCH()))
       CCILatchedDir = (int)GlobalVariableGet(GV_CCILATCH());
-   if(GlobalVariableCheck(GV_PEAKEQ()))
-      PeakEquity = GlobalVariableGet(GV_PEAKEQ());
    if(GlobalVariableCheck(GV_REDIR()))
       ReEntryDirection = (int)GlobalVariableGet(GV_REDIR());
    if(GlobalVariableCheck(GV_REPRICE()))
@@ -679,7 +663,7 @@ void RestoreStateFromGlobalVariables()
 // +------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== ZEUS AI BUILD 2026-12-17 | Entry=RC96+CCI(latched trigger, Buy<=", CCI_BuyThreshold, " Sell>=", CCI_SellThreshold, ", SoftRelatch=", UseCCISoftRelatch, ")+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI(live)+brick reversal, 1.5-brick SL/TP, post-TP1 SL=live tick, ReEntryMode=", ReEntryMode, ", MaxDrawdownPercent=", MaxDrawdownPercent, "% | AI temporarily OFF ===");
+   Print("=== ZEUS AI BUILD 2026-12-17 | Entry=RC96+CCI(latched trigger, Buy<=", CCI_BuyThreshold, " Sell>=", CCI_SellThreshold, ", SoftRelatch=", UseCCISoftRelatch, ")+brick agreement+Jerk gate+same-dir block, Exit=SL/TP/CCI arm-trigger+brick/T4 RC96+CCI(live)+brick reversal, 1.5-brick SL/TP, post-TP1 SL=live tick, ReEntryMode=", ReEntryMode, " | AI temporarily OFF ===");
    lastBarTime          = 0;
    ReadyToTrade         = false;
    ChartSettleTickCount = GetTickCount(); // unconditional -- covers every attach/restart, not just the "trades were open" case
@@ -774,7 +758,6 @@ void OnDeinit(const int reason)
    GlobalVariableSet(GV_ARM(), CCIArmedForExit     ? 1.0 : 0.0);
    GlobalVariableSet(GV_BLOCK(), (double)BlockedDir);
    GlobalVariableSet(GV_CCILATCH(), (double)CCILatchedDir);
-   GlobalVariableSet(GV_PEAKEQ(), PeakEquity);
    GlobalVariableSet(GV_REDIR(), (double)ReEntryDirection);
    GlobalVariableSet(GV_REPRICE(), ReEntryPrice);
 
@@ -1439,80 +1422,6 @@ bool ExistsT1()
 }
 
 // +------------------------------------------------------------------+
-// CheckDrawdownCap (MaxDrawdownPercent) -- a universal circuit breaker,
-// independent of UseZeusAI (applies to the fixed-rule path too, since
-// that's the default). Updates PeakEquity (this run's all-time-high
-// AccountEquity()) and recomputes DrawdownCapActive every tick. The
-// instant drawdown-from-peak reaches MaxDrawdownPercent, every open
-// position from this EA is force-closed immediately (FIFO-safe,
-// oldest-ticket-first, same pattern as every other batch-close in this
-// file) and DrawdownCapActive stays true -- blocking the normal entry
-// check and Re-Entry Mode below -- until equity recovers back under
-// the threshold, at which point it clears on its own (self-resuming,
-// not a one-time trip). Called unconditionally every tick, same
-// cadence as CheckVirtualSL()/CheckVirtualTP(), so existing trades are
-// never left exposed past the cap even intrabar.
-// +------------------------------------------------------------------+
-void CheckDrawdownCap()
-{
-   PeakEquity = MathMax(PeakEquity, AccountEquity());
-   double ddPct = (PeakEquity > 0) ? MathMax((PeakEquity - AccountEquity()) / PeakEquity * 100.0, 0.0) : 0.0;
-   DrawdownCapActive = (ddPct >= MaxDrawdownPercent);
-
-   if(!DrawdownCapActive || CountTrades() == 0) return;
-
-   int ddTickets[10];
-   int ddCount = 0;
-   for(int i = OrdersTotal() - 1; i >= 0; i--)
-   {
-      if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES)) continue;
-      if(OrderMagicNumber() != MagicNumber || OrderSymbol() != Symbol()) continue;
-      if(ddCount < 10) ddTickets[ddCount++] = OrderTicket();
-   }
-   for(int a = 1; a < ddCount; a++)
-   {
-      int keyT = ddTickets[a];
-      int b = a - 1;
-      while(b >= 0 && ddTickets[b] > keyT)
-      {
-         ddTickets[b + 1] = ddTickets[b];
-         b--;
-      }
-      ddTickets[b + 1] = keyT;
-   }
-   for(int q = 0; q < ddCount; q++)
-   {
-      int ticket = ddTickets[q];
-      if(!OrderSelect(ticket, SELECT_BY_TICKET, MODE_TRADES)) continue;
-      double cp = (OrderType() == OP_BUY) ? Bid : Ask;
-      if(OrderClose(ticket, OrderLots(), cp, Slippage))
-      {
-         Print("EA: MaxDrawdownPercent cap reached (dd=", DoubleToStr(ddPct, 2),
-               "% >= ", DoubleToStr(MaxDrawdownPercent, 2), "%) -- force-closed ticket=", ticket);
-         VirtualRemove(ticket);
-         RemoveKnownTicket(ticket);
-      }
-      else
-      {
-         Print("EA: MaxDrawdownPercent force-close FAILED ticket=", ticket, " err=", GetLastError(),
-               " -- stopping this pass (FIFO: retries from oldest next tick)");
-         break;
-      }
-   }
-   if(CountTrades() == 0)
-   {
-      knownTicketCount = 0;
-      ArrayResize(knownTickets, 0);
-      BreakEvenTriggered = false;
-      T1_WasOpen         = false;
-      CCIArmedForExit     = false;
-      GlobalVariableSet(GV_BEF(), 0.0);
-      GlobalVariableSet(GV_T1(),  0.0);
-      GlobalVariableSet(GV_ARM(), 0.0);
-   }
-}
-
-// +------------------------------------------------------------------+
 // CheckVirtualSL - candle close only
 // +------------------------------------------------------------------+
 void CheckVirtualSL()
@@ -1882,7 +1791,6 @@ void OnTick()
    // ================================================================
    CheckVirtualSL();
    CheckVirtualTP();
-   CheckDrawdownCap();
 
    // ================================================================
    // GATE 2: Startup lockout (2 real minutes after restart with open
@@ -2272,7 +2180,7 @@ void OnTick()
    // flat, entries allowed) -- just not the direction-confirmation ones.
    if(ReEntryMode && ReEntryDirection != 0 &&
       ReadyToTrade && !WaitingForNewCycle &&
-      CountTrades() == 0 && AllowNewEntries && !DrawdownCapActive)
+      CountTrades() == 0 && AllowNewEntries)
    {
       double reClose = Close[1];
       bool   reHit = (ReEntryDirection == 1 && reClose >= ReEntryPrice) ||
@@ -2306,7 +2214,7 @@ void OnTick()
    // re-entry) -- that direction stays blocked until the OPPOSITE
    // direction's entry condition fires at least once.
    if(ReadyToTrade && !WaitingForNewCycle &&
-      CountTrades() == 0 && AllowNewEntries && !DrawdownCapActive)
+      CountTrades() == 0 && AllowNewEntries)
    {
       double cciEntry  = GetCCI_Value(1);
       int    cciDir    = CCI_Dir(cciEntry);
