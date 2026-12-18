@@ -4,19 +4,16 @@ quota_environment_v6.py
 
 Retrain #5: same v4 architecture (reward-hacking fix, 8-action masked
 entry-scale + hold/exit-now), with ONE change -- the quota/pace target
-used in both the "pace" feature and the skip penalty is now 5% per DAY
-(QUOTA_WINDOW_DAYS=1, QUOTA_TARGET=0.05) instead of the original 10%
+used in both the "pace" feature and the skip penalty is now 1% per DAY
+(QUOTA_WINDOW_DAYS=1, QUOTA_TARGET=0.01) instead of the original 10%
 per 30-day trailing window, per user request (AI_QuotaTargetPct/
 AI_QuotaWindowDays in ZeusAI.mq4 -- this is what those inputs feed).
-
-Flagged to the user before training: 5%/day compounded is an extremely
-aggressive target (~(1.05)^252, a roughly millionfold annual return if
-ever sustained) versus the prior ~0.32%/day-equivalent target -- the
-"behind pace" skip-penalty will likely be pinned near its maximum
-almost permanently, which could push the agent toward taking every
-signal indiscriminately rather than being selective. Built and trained
-as requested regardless; results (including entry/skip action
-distribution) reported for the user to judge.
+An initial pass at 5%/day was requested first, then changed to 1%/day
+before that run finished -- 1%/day compounded is still aggressive
+(~(1.01)^252, roughly a 12x annual return if ever sustained) but far
+more plausible than 5%/day's ~millionfold figure. Built and trained as
+requested; results (including entry/skip action distribution) reported
+for the user to judge.
 
 v5's randomized drawdown-target feature/penalty is NOT included here --
 parked per user request after it regressed results (near-constant
@@ -92,7 +89,7 @@ MAX_LOTS_PER_TRADE = 50.0
 ZEUS_WEIGHTS = [20, 25, 25, 30]
 
 QUOTA_WINDOW_DAYS = 1    # was 30 -- per user request, daily instead of monthly
-QUOTA_TARGET = 0.05      # was 0.10 -- 5% per day instead of 10% per 30-day window
+QUOTA_TARGET = 0.01      # was 0.10 -- 1% per day instead of 10% per 30-day window (changed from an initial 5%/day per further user request)
 SKIP_PENALTY_ALPHA = 1.0
 
 # Base = the user's CURRENT live defaults (ZeusAI.mq4: SL=300,
