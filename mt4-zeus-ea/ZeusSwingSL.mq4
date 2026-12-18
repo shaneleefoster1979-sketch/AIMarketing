@@ -16,12 +16,16 @@
 // preserving the same ratio shape the live EA already uses, just
 // DYNAMIC per trade instead of fixed -- T4 stays an uncapped runner.
 //
-// If no valid HL (for a buy) or LH (for a sell) has been confirmed yet,
-// or the resulting R is below MinSLDistancePoints (a genuinely
-// unusable, too-tight structural stop), the entry is SKIPPED entirely
-// rather than silently falling back to a fixed distance -- consistent
-// with the traditional discipline of not trading a setup that doesn't
-// offer a sane invalidation point.
+// NEVER skips an entry for lack of structure -- this EA takes EXACTLY
+// the same trades as the live ZeusAI.mq4 (same entry gate, untouched),
+// only the SL/TP SIZE differs per trade. If no confirmed HL/LH anchor
+// is usable (the common case -- confirmation lags live price by
+// SwingLookback bricks, so by the time the entry gate fires, price has
+// often already moved past the last CONFIRMED pivot), it falls back to
+// the lowest Low/highest High over StructureFallbackBars recent
+// bricks, then to a fixed 2-brick distance as a last resort.
+// MinSLDistancePoints is likewise a floor (widens a too-tight stop),
+// never a reason to skip. See ComputeStructuralSLTP()'s own comment.
 //
 // The AI path (UseZeusAI, off by default) is UNCHANGED and untouched --
 // its SL/TP table is self-contained and never read StopLossPoints/
@@ -222,7 +226,8 @@ input int    TP3                   = 900;   // T3 TP in points (4.5 bricks, same
 input int    TP4                   = 0;     // T4 TP (0 = no TP, runner) -- unchanged, still uncapped. NOTE: StopLossPoints/TP1-3 above are now UNUSED by the non-AI entry path in this file -- see header comment. Still read by the AI path's own table and an unrelated restart-recovery fallback.
 input int    SwingLookback         = 5;     // TEST BUILD: bars required on EACH side to confirm a swing high/low (same fractal detection as MarketStructureHHLL.mq4/HHLL_SwingEA.mq4). Confirmation lags by this many bricks, same as those files.
 input int    SLBufferPoints        = 50;    // TEST BUILD: SL sits this many points BEYOND the swing pivot (5 pips default) -- "just higher/lower than," not exactly at it.
-input int    MinSLDistancePoints   = 100;   // TEST BUILD: if the resulting structural SL distance (entry to pivot+buffer) is below this, the setup is SKIPPED entirely (too tight a stop to be a usable structural setup) rather than widened to a fixed floor.
+input int    MinSLDistancePoints   = 100;   // TEST BUILD: a FLOOR, not a skip -- if the resulting structural SL distance (entry to pivot+buffer) is below this, it's widened to this minimum. The entry always still happens.
+input int    StructureFallbackBars = 50;    // TEST BUILD: when no latched HL/LH is usable (the common case -- see ComputeStructuralSLTP()'s comment), the lowest Low/highest High over this many recent bricks is used instead, so an entry is NEVER skipped for lack of structure.
 input int    BrickSizePoints       = 200;   // 20-pip bricks on a 3-digit broker = 200 points. TP triggers on BRICK COUNT (tpPoints/BrickSizePoints FAVORABLE bricks closed since entry -- only bricks printing in the trade's own direction count, a pullback brick against the position does not), not price. SL (pre-breakeven) triggers the same way on ADVERSE bricks, but WEIGHTED: see SLBricksFromPoints() -- the first adverse brick is always a Renko reversal brick (2x the normal brick distance), so fewer adverse bricks are needed than the naive tpPoints/BrickSizePoints count.
 input bool   Trade1Enabled         = true;
 input bool   Trade2Enabled         = true;
@@ -1126,36 +1131,77 @@ void UpdateSwingStructure()
 }
 
 // Computes the structural SL distance and 1R/2R/3R TP ladder for a
-// prospective entry in `dir` at `entryPrice`. Returns false (skip the
-// entry entirely) if no valid HL/LH anchor exists yet, the anchor is
-// already on the wrong side of price (stale), or the resulting R is
-// below MinSLDistancePoints.
-bool ComputeStructuralSLTP(int dir, double entryPrice, int &slPoints, int &tp0, int &tp1, int &tp2, int &tp3)
+// prospective entry in `dir` at `entryPrice`. NEVER skips the entry --
+// per request, this EA must take EXACTLY the same trades as the live
+// ZeusAI.mq4 (same CCI+brick+RC+Jerk gate, untouched), only the SL/TP
+// SIZE varies per trade based on structure. Three-level fallback so a
+// usable anchor always exists:
+//   1. The latched HL (buy) / LH (sell) anchor, if it exists AND is
+//      still on the correct side of entryPrice (genuinely usable).
+//   2. Otherwise, the lowest Low (buy) / highest High (sell) over the
+//      last StructureFallbackBars bricks -- a looser "most recent
+//      pullback extreme" that doesn't need full fractal confirmation.
+//      This is what actually exists most of the time the entry gate
+//      fires, since the rigorously-confirmed HL/LH necessarily lags
+//      live price action by SwingLookback bricks -- by the time
+//      CCI+brick+RC+Jerk all agree, price has often already moved past
+//      the last CONFIRMED pivot.
+//   3. Otherwise (only possible very early in a short history, with
+//      fewer than StructureFallbackBars bricks available at all), a
+//      fixed 2-brick distance as a last-resort floor.
+// MinSLDistancePoints is likewise a FLOOR, not a skip condition -- a
+// too-tight structural distance just gets widened to this minimum.
+void ComputeStructuralSLTP(int dir, double entryPrice, int &slPoints, int &tp0, int &tp1, int &tp2, int &tp3)
 {
-   double slPrice;
-   if(dir == 1)
+   double slPrice = 0;
+   bool   found   = false;
+
+   if(dir == 1 && haveHL)
    {
-      if(!haveHL) return false;
-      slPrice = lastHLPrice - SLBufferPoints * Point;
+      double cand = lastHLPrice - SLBufferPoints * Point;
+      if(cand < entryPrice) { slPrice = cand; found = true; }
    }
-   else
+   else if(dir == -1 && haveLH)
    {
-      if(!haveLH) return false;
-      slPrice = lastLHPrice + SLBufferPoints * Point;
+      double cand = lastLHPrice + SLBufferPoints * Point;
+      if(cand > entryPrice) { slPrice = cand; found = true; }
+   }
+
+   if(!found)
+   {
+      int lookBars = MathMin(StructureFallbackBars, Bars - 2);
+      if(lookBars < 1) lookBars = 1;
+      if(dir == 1)
+      {
+         double lowest = Low[1];
+         for(int b = 2; b <= lookBars; b++) if(Low[b] < lowest) lowest = Low[b];
+         double cand = lowest - SLBufferPoints * Point;
+         if(cand < entryPrice) { slPrice = cand; found = true; }
+      }
+      else
+      {
+         double highest = High[1];
+         for(int b = 2; b <= lookBars; b++) if(High[b] > highest) highest = High[b];
+         double cand = highest + SLBufferPoints * Point;
+         if(cand > entryPrice) { slPrice = cand; found = true; }
+      }
+   }
+
+   if(!found)
+   {
+      int fixedDist = BrickSizePoints * 2; // last-resort floor, should be rare
+      slPrice = (dir == 1) ? (entryPrice - fixedDist * Point) : (entryPrice + fixedDist * Point);
    }
 
    double rPriceDist = (dir == 1) ? (entryPrice - slPrice) : (slPrice - entryPrice);
-   if(rPriceDist <= 0) return false; // pivot already on the wrong side of price -- stale anchor
-
    int rPoints = (int)MathRound(rPriceDist / Point);
-   if(rPoints < MinSLDistancePoints) return false;
+   if(rPoints < MinSLDistancePoints) rPoints = MinSLDistancePoints; // floor, never a skip
 
    slPoints = rPoints;
    tp0 = rPoints;       // 1R
    tp1 = rPoints * 2;   // 2R
    tp2 = rPoints * 3;   // 3R
    tp3 = 0;             // T4 runner, unchanged
-   return true;
 }
 
 // +------------------------------------------------------------------+
@@ -2392,20 +2438,14 @@ void OnTick()
       if(reHit)
       {
          int reSL, reTp0, reTp1, reTp2, reTp3;
-         if(ComputeStructuralSLTP(ReEntryDirection, reClose, reSL, reTp0, reTp1, reTp2, reTp3))
-         {
-            Print("EA: Re-Entry Mode triggered -- price closed back at entry (",
-                  DoubleToStr(ReEntryPrice, Digits), ") -- reopening ",
-                  (ReEntryDirection == 1 ? "BUY" : "SELL"), " structural SL=", reSL, "pts");
-            int tpArrRe[4];
-            tpArrRe[0] = reTp0; tpArrRe[1] = reTp1; tpArrRe[2] = reTp2; tpArrRe[3] = reTp3;
-            if(ReEntryDirection == 1) OpenAll(OP_BUY,  reSL, tpArrRe);
-            else                      OpenAll(OP_SELL, reSL, tpArrRe);
-         }
-         else
-         {
-            Print("EA: Re-Entry Mode conditions met but no valid structural SL right now -- skipped");
-         }
+         ComputeStructuralSLTP(ReEntryDirection, reClose, reSL, reTp0, reTp1, reTp2, reTp3);
+         Print("EA: Re-Entry Mode triggered -- price closed back at entry (",
+               DoubleToStr(ReEntryPrice, Digits), ") -- reopening ",
+               (ReEntryDirection == 1 ? "BUY" : "SELL"), " structural SL=", reSL, "pts");
+         int tpArrRe[4];
+         tpArrRe[0] = reTp0; tpArrRe[1] = reTp1; tpArrRe[2] = reTp2; tpArrRe[3] = reTp3;
+         if(ReEntryDirection == 1) OpenAll(OP_BUY,  reSL, tpArrRe);
+         else                      OpenAll(OP_SELL, reSL, tpArrRe);
       }
    }
 
@@ -2464,24 +2504,19 @@ void OnTick()
          }
          else
          {
-            // TEST BUILD: structural SL (HL for a buy, LH for a sell)
-            // instead of the fixed StopLossPoints/TP1-4 -- see
-            // ComputeStructuralSLTP()'s declaration comment. Skips the
-            // entry entirely (no fallback to a fixed distance) if no
-            // valid anchor exists yet.
+            // TEST BUILD: structural SL (HL for a buy, LH for a sell,
+            // cascading to a looser recent-extreme fallback and finally
+            // a fixed floor -- see ComputeStructuralSLTP()'s declaration
+            // comment) instead of the fixed StopLossPoints/TP1-4. NEVER
+            // skips -- this EA takes exactly the same trades the live
+            // ZeusAI.mq4 would, only the SL/TP size varies.
             int slPtsStruct, tp0s, tp1s, tp2s, tp3s;
-            if(ComputeStructuralSLTP(entryDir, Close[1], slPtsStruct, tp0s, tp1s, tp2s, tp3s))
-            {
-               int tpArrFixed[4];
-               tpArrFixed[0] = tp0s; tpArrFixed[1] = tp1s; tpArrFixed[2] = tp2s; tpArrFixed[3] = tp3s;
-               Print("EA: structural entry -- dir=", entryDir, " SL=", slPtsStruct, "pts (1R) TP1=", tp0s, " TP2=", tp1s, " TP3=", tp2s);
-               if(entryDir > 0) OpenAll(OP_BUY,  slPtsStruct, tpArrFixed);
-               else              OpenAll(OP_SELL, slPtsStruct, tpArrFixed);
-            }
-            else
-            {
-               Print("EA: entry signal confirmed (dir=", entryDir, ") but no valid structural SL right now (haveHL=", haveHL, " haveLH=", haveLH, ") -- skipped");
-            }
+            ComputeStructuralSLTP(entryDir, Close[1], slPtsStruct, tp0s, tp1s, tp2s, tp3s);
+            int tpArrFixed[4];
+            tpArrFixed[0] = tp0s; tpArrFixed[1] = tp1s; tpArrFixed[2] = tp2s; tpArrFixed[3] = tp3s;
+            Print("EA: structural entry -- dir=", entryDir, " SL=", slPtsStruct, "pts (1R) TP1=", tp0s, " TP2=", tp1s, " TP3=", tp2s);
+            if(entryDir > 0) OpenAll(OP_BUY,  slPtsStruct, tpArrFixed);
+            else              OpenAll(OP_SELL, slPtsStruct, tpArrFixed);
          }
       }
    }
