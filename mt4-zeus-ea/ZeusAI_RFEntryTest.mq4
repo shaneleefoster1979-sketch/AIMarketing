@@ -1,6 +1,6 @@
 // +------------------------------------------------------------------+
 // ZeusAI_RFEntryTest.mq4 -- STRATEGY-TESTER-ONLY TEST BUILD.
-// Full copy of the live ZeusAI.mq4 (today's defaults: CCI +-60, RC(8),
+// Full copy of the live ZeusAI.mq4 (today's defaults: CCI +-60, RC(12),
 // soft-relatch off, 0.75x SL/TP, original price-return-only Re-Entry
 // Mode) with an entry-only Random Forest / fitted-Q model wired in,
 // per direct request to try Random Forest instead of another DQN
@@ -235,7 +235,7 @@ input int    CCI_Period            = 14;    // standard CCI period. CCI is now t
 input double CCI_BuyThreshold       = -60;  // CCI at or below this level triggers the buy side (CCI_Dir()'s latch, and CCI_LiveDir()'s instantaneous check for T4's exit).
 input double CCI_SellThreshold      = 60;   // CCI at or above this level triggers the sell side.
 input bool   UseRC96Filter         = true;  // Gate (not a direction source): require RC(RC_SecondaryPeriod) to AGREE with the CCI+brick entry direction before entry is permitted -- the OVERALL TREND filter. Entry-only -- NOT part of the exit.
-input int    RC_SecondaryPeriod    = 8;     // the only RC period left in this file -- used solely as the UseRC96Filter overall-trend confirmation and as the RF model's rc_now feature.
+input int    RC_SecondaryPeriod    = 12;    // the only RC period left in this file -- used solely as the UseRC96Filter overall-trend confirmation and as the RF model's rc_now feature. Changed from 8 to 12 per direct instruction after real Strategy Tester testing found RC(12) better in practice (the live EA's own default was updated the same way). The RF model was trained reading RC(8), not RC(12) -- feeding it RC(12) instead is a train/serve mismatch, but rc_now is this model's LEAST important of its 6 features by a wide margin (~0.3% importance vs. 20-30% for the top features), so the practical effect on the model's own decisions should be minor. The entry GATE (UseRC96Filter), which decides whether a trade happens at all, is the part this change actually matters for.
 input bool   UseCCISoftRelatch     = false; // Defaulted OFF per optimize_defaults.py's stability sweep -- see the live EA's own comment on this input for the full rationale.
 input bool   UseJerkFilter         = true;  // Gate (not a direction source): require Jerk to AGREE with the CCI+brick entry direction (Jerk>0=buy, Jerk<0=sell -- normal/momentum sign) before entry is permitted. Entry-only -- NOT part of the exit.
 input string Jerk_IndicatorName    = "Jerk Indicator"; // exact name iCustom() loads by -- include a subfolder prefix (e.g. "Market\\Jerk Indicator") if it's not directly in MQL4/Indicators
