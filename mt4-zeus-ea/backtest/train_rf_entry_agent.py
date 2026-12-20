@@ -37,7 +37,7 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import r2_score
 
 sys.path.insert(0, str(Path(__file__).parent))
-from quota_environment_v6 import QuotaEnvV6, N_ENTRY_ACTIONS, EXIT_HOLD_ACTION
+from quota_environment_v6 import QuotaEnvV6, N_ENTRY_ACTIONS, EXIT_HOLD_ACTION, EXIT_NOW_ACTION
 from rf_entry_environment import (
     N_FEATURES, MAX_DRAWDOWN_CAP_PCT, BASELINE_ENTRY_ACTION,
     collect_decision_points, build_dataset, extract_features, apply_drawdown_cap,
@@ -57,7 +57,14 @@ def train_rf(dev_df) -> RandomForestRegressor:
     X, y = build_dataset(dev_df, points)
     print(f"  {X.shape[0]} rows, {X.shape[1]} columns")
 
-    model = RandomForestRegressor(n_estimators=400, max_depth=None, min_samples_leaf=5,
+    # Tree count/depth constrained for MQL4 portability -- a full
+    # unconstrained forest (400 trees, no depth limit) would be
+    # thousands of nodes per tree, impractical to port faithfully.
+    # Trained and reported on THIS exact model (not a larger "research"
+    # model evaluated separately) so what gets tested in MT4 matches
+    # what's reported here -- the whole point of building a real test
+    # EA instead of trusting Python numbers alone.
+    model = RandomForestRegressor(n_estimators=50, max_depth=8, min_samples_leaf=10,
                                    random_state=0, n_jobs=-1)
     model.fit(X, y)
 
@@ -87,21 +94,39 @@ def rf_choose_action(model: RandomForestRegressor, features: np.ndarray) -> int:
 def evaluate_full(df, choose_action_fn) -> dict:
     """Genuine sequential rollout -- unlike the counterfactual training
     labels, the chosen action here really does change env state, equity,
-    and which bars become future decision points. The 10% drawdown cap
-    is enforced here, AFTER choose_action_fn picks its preferred action,
-    exactly mirroring MaxDrawdownPercent's placement in
-    ZeusAI_DQNv4Test.mq4 (inside the AI's own decision function)."""
+    and which bars become future decision points. Two drawdown
+    mechanisms, both keyed off the SAME peak-equity tracker (peak is
+    tracked from MARK-TO-MARKET equity -- realized + floating P&L of
+    any open legs -- every bar, not just realized equity; the two only
+    ever differ while a trade is open, exactly where the earlier
+    skip/size-only version had a gap):
+      1. Entry-time: forces the smallest 0.5x scale once the cap is hit
+         (apply_drawdown_cap), same as before.
+      2. NEW -- mid-trade circuit breaker: checked every bar while ANY
+         leg is open (the env's "exit" decision point), not just at new
+         entries. If MTM drawdown has crossed the cap, force-closes the
+         whole batch immediately via EXIT_NOW_ACTION, even though this
+         is otherwise an entry-only model with no learned exit --
+         this is a deterministic, rule-based safety valve (identical in
+         spirit to the mechanical SL itself), not something the model
+         decides, so it can't reintroduce the exit-side reward-hacking
+         that sank the DQN variants. Closes the gap where a trade
+         already open before drawdown crossed 10% could previously ride
+         all the way to its own stop regardless of the cap."""
     env = QuotaEnvV6(df)
     obs = env.reset()
     done = env._done_immediately
-    peak_equity = env.equity
+    peak_mtm_equity = env.equity
     cap_overrides = 0
+    mtm_stops = 0
     entry_action_counts: dict[int, int] = {}
     while not done:
-        peak_equity = max(peak_equity, env.equity)
-        dd_pct = (peak_equity - env.equity) / peak_equity * 100.0 if peak_equity > 0 else 0.0
+        row = env.df.iloc[env.i]
+        mtm_equity_now = env._mtm_equity(float(row["close"]))
+        peak_mtm_equity = max(peak_mtm_equity, mtm_equity_now)
+        dd_pct = (peak_mtm_equity - mtm_equity_now) / peak_mtm_equity * 100.0 if peak_mtm_equity > 0 else 0.0
+
         if env.pending_mode == "entry":
-            row = env.df.iloc[env.i]
             features = extract_features(row, obs, dd_pct)
             raw_action = choose_action_fn(features)
             action = apply_drawdown_cap(raw_action, dd_pct)
@@ -109,7 +134,11 @@ def evaluate_full(df, choose_action_fn) -> dict:
                 cap_overrides += 1
             entry_action_counts[action] = entry_action_counts.get(action, 0) + 1
         else:
-            action = EXIT_HOLD_ACTION
+            if dd_pct >= MAX_DRAWDOWN_CAP_PCT:
+                action = EXIT_NOW_ACTION
+                mtm_stops += 1
+            else:
+                action = EXIT_HOLD_ACTION
         obs, reward, done, info = env.step(action)
 
     tl = info["trade_log"]
@@ -119,6 +148,7 @@ def evaluate_full(df, choose_action_fn) -> dict:
         "trades": len(tl), "win_rate": wins / len(tl) * 100 if tl else float("nan"),
         "ending_equity": info["equity"], "max_dd_pct": dd_pct_final, "max_dd_dollars": dd_dollars,
         "entry_actions": entry_action_counts, "cap_overrides": cap_overrides,
+        "mtm_stops": mtm_stops,
     }
 
 
@@ -157,7 +187,9 @@ if __name__ == "__main__":
         for a in range(1, N_ENTRY_ACTIONS):
             action_names[a] = f"scale={SCALE_CHOICES[a-1]:.2f}x"
         summary = {action_names[a]: c for a, c in sorted(rf_eval["entry_actions"].items())}
-        print(f"  RF entry action distribution: {summary}  (cap-forced 0.5x overrides: {rf_eval['cap_overrides']})")
+        print(f"  RF entry action distribution: {summary}  "
+              f"(cap-forced 0.5x overrides: {rf_eval['cap_overrides']}, mid-trade MTM stops: {rf_eval['mtm_stops']})")
+        print(f"  baseline+cap mid-trade MTM stops: {base_capped['mtm_stops']}")
 
     Path("data/processed").mkdir(parents=True, exist_ok=True)
     joblib.dump(model, "data/processed/rf_entry_agent.joblib")
