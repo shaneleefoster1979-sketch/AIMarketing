@@ -158,13 +158,52 @@ def write_files(roots, feature, threshold, left, right, leaf_value) -> None:
         for r in roots:
             f.write(f"{r}\n")
 
+    # Fixed-point, never scientific notation -- repr() on a small float
+    # (several node thresholds/leaf values are as small as 1e-17, true
+    # split-boundary noise, but plenty are meaningfully small at ~1e-5,
+    # e.g. a dd_gap or log_eq feature comparison) produces strings like
+    # "6.008660056977533e-05". MQL4's StringToDouble() does not reliably
+    # parse exponential notation -- it stops at the 'e' and returns a
+    # value off by orders of magnitude, silently corrupting that node's
+    # split. 12 decimal places preserves meaningful precision down to
+    # dd_gap/pace/log_eq's real scale while rounding the ~1e-17 noise
+    # values to a harmless 0.0.
     nodes_path = OUT_DIR / "rf_entry_nodes.csv"
     with open(nodes_path, "w") as f:
         for i in range(n_nodes):
-            f.write(f"{feature[i]},{threshold[i]!r},{left[i]},{right[i]},{leaf_value[i]!r}\n")
+            f.write(f"{feature[i]},{threshold[i]:.12f},{left[i]},{right[i]},{leaf_value[i]:.12f}\n")
 
     for p in (meta_path, roots_path, nodes_path):
         print(f"  wrote {p} ({p.stat().st_size / 1e6:.2f} MB)")
+
+    # Guard against this exact bug recurring silently -- MQL4's
+    # StringToDouble() can't parse scientific notation, so verify the
+    # file we just wrote never contains an 'e' exponent.
+    with open(nodes_path) as f:
+        for lineno, line in enumerate(f, 1):
+            if "e" in line.lower():
+                raise RuntimeError(f"{nodes_path}:{lineno} contains scientific notation: {line!r}")
+    print("  verified: no scientific notation in rf_entry_nodes.csv")
+
+
+def reload_from_files() -> tuple:
+    """Reads the just-written files back exactly as strings (the same
+    round-trip MQL4's FileReadString()/StringToDouble() will do) and
+    returns the resulting arrays -- used to re-verify that truncating
+    to 12 decimal places didn't change any node's split or leaf value
+    enough to matter."""
+    with open(OUT_DIR / "rf_entry_roots.csv") as f:
+        roots = [int(line.strip()) for line in f]
+    feature, threshold, left, right, leaf_value = [], [], [], [], []
+    with open(OUT_DIR / "rf_entry_nodes.csv") as f:
+        for line in f:
+            parts = line.strip().split(",")
+            feature.append(int(parts[0]))
+            threshold.append(float(parts[1]))
+            left.append(int(parts[2]))
+            right.append(int(parts[3]))
+            leaf_value.append(float(parts[4]))
+    return roots, feature, threshold, left, right, leaf_value
 
 
 if __name__ == "__main__":
@@ -174,10 +213,15 @@ if __name__ == "__main__":
 
     roots, feature, threshold, left, right, leaf_value = flatten_forest(model)
 
-    print("Verifying export fidelity against sklearn predict()...")
+    print("Verifying export fidelity against sklearn predict() (in-memory, full precision)...")
     verify(model, roots, feature, threshold, left, right, leaf_value)
 
     print("Writing MT4 data files...")
     write_files(roots, feature, threshold, left, right, leaf_value)
+
+    print("Re-verifying against the ACTUAL WRITTEN FILES, round-tripped through text "
+          "(the same parse MQL4 will do) -- catches any precision loss from the 12-decimal truncation...")
+    r_roots, r_feature, r_threshold, r_left, r_right, r_leaf_value = reload_from_files()
+    verify(model, r_roots, r_feature, r_threshold, r_left, r_right, r_leaf_value)
     print("\nCopy rf_entry_meta.csv, rf_entry_roots.csv, rf_entry_nodes.csv into")
     print("MT4's Files\\Common\\Files folder (FILE_COMMON) before running ZeusAI_RFEntryTest.mq4.")
