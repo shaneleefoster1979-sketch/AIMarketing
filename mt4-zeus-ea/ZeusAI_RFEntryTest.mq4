@@ -63,6 +63,29 @@
 //
 // Distinct MagicNumber (112311) so this can never collide with or
 // affect the live ZeusAI.mq4 or any other test build in this project.
+//
+// UPDATE 2026-12-20: real Strategy Tester results came back far worse
+// than the Python backtest (40%+ drawdowns vs. the reported 15.9%).
+// Root cause found and fixed: SL/TP here used to trigger on a COUNTED-
+// BRICK approximation (SLBricksFromPoints()/tpBricks, via integer
+// division against BrickSizePoints), which this EA has only ever used
+// at ONE fixed SL distance (300pts) its entire history -- the first
+// thing to ever vary that distance (this RF model) exposed that EVERY
+// scale from 0.5x-1.5x collapses to the SAME slBricks=1 through that
+// formula, while GetLotSize() still sizes the position off the much
+// smaller NOMINAL distance -- a real stop-out loss far bigger,
+// relative to intended risk, than the nominal distance implied. A
+// second, compounding bug: T1's TP at 0.5x scale (150pts = 0.75
+// bricks) integer-divided to tpBricks=0, which this EA's code
+// interprets as "no target, it's a runner" (the same sentinel an
+// intentionally-uncapped leg uses) -- so T1 never took profit, and
+// breakeven (which only fires once T1 closes) never engaged either.
+// Both bugs hit hardest exactly where the RF model leaned most (0.5x/
+// 0.75x were its two most-picked non-default scales). CheckVirtualSL()/
+// CheckVirtualTP() now check PRICE LEVEL ONLY, removing the brick-count
+// path entirely -- matching exactly what the Python training/backtest
+// already assumed, so there is no longer a live-vs-Python mismatch to
+// cause this.
 // +------------------------------------------------------------------+
 
 // +------------------------------------------------------------------+
@@ -1293,6 +1316,20 @@ void CheckVirtualSL()
       int ticket = OrderTicket();
       bool hit = false;
 
+      // PRICE-LEVEL ONLY in this test build -- see header comment on
+      // the brick-count quantization bug this replaces. The live EA's
+      // brick-count SL trigger (SLBricksFromPoints()) was only ever
+      // exercised at ONE fixed SL distance (300pts) for this whole
+      // project's history, where it happens to round to exactly 1
+      // brick; varying the distance (what the RF model does) exposed
+      // that EVERY scale from 0.5x-1.5x collapses to the same
+      // slBricks=1 via that formula's integer division, while
+      // GetLotSize() still sizes the position off the much smaller
+      // NOMINAL distance -- a real loss on stop-out far bigger,
+      // relative to the intended risk, than the nominal distance
+      // implies. Checking price level directly (matching exactly what
+      // the Python training/backtest already assumed) removes this
+      // mismatch at the root instead of patching the rounding.
       if(BreakEvenTriggered)
       {
          double vsl = VirtualGetSL(ticket);
@@ -1301,20 +1338,12 @@ void CheckVirtualSL()
          if(OrderType() == OP_BUY  && livePrice <= vsl) hit = true;
          if(OrderType() == OP_SELL && livePrice >= vsl) hit = true;
       }
-      else if(!ChartHasSettled())
+      else
       {
          double vsl = VirtualGetSL(ticket);
          if(vsl == 0) continue;
          if(OrderType() == OP_BUY  && candleClose <= vsl) hit = true;
          if(OrderType() == OP_SELL && candleClose >= vsl) hit = true;
-      }
-      else
-      {
-         int slBricks = VirtualGetSLBricks(ticket);
-         if(slBricks == 0) continue;
-         int adverseType = (OrderType() == OP_BUY) ? OP_SELL : OP_BUY;
-         int adverseBricks = CountFavorableBricksSinceEntry(adverseType, OrderOpenTime());
-         hit = (adverseBricks >= slBricks);
       }
 
       if(hit && qCount < 10)
@@ -1358,17 +1387,10 @@ void CheckVirtualSL()
             Print("EA: VSL hit (breakeven price, live tick) - closed ticket=", ticket,
                   " LivePrice=", cp, " VSL=", VirtualGetSL(ticket));
          }
-         else if(!ChartHasSettled())
-         {
-            Print("EA: VSL hit (price fallback - chart not yet settled) - closed ticket=", ticket,
-                  " CandleClose=", candleClose, " VSL=", VirtualGetSL(ticket));
-         }
          else
          {
-            int adverseType = (OrderType() == OP_BUY) ? OP_SELL : OP_BUY;
-            Print("EA: VSL hit (weighted adverse brick count) - closed ticket=", ticket,
-                  " adverseBricksSinceEntry=", CountFavorableBricksSinceEntry(adverseType, OrderOpenTime()),
-                  " target=", VirtualGetSLBricks(ticket), " closePrice=", cp);
+            Print("EA: VSL hit (price level, candle close) - closed ticket=", ticket,
+                  " CandleClose=", candleClose, " VSL=", VirtualGetSL(ticket));
          }
          VirtualRemove(ticket);
          RemoveKnownTicket(ticket);
@@ -1418,20 +1440,20 @@ void CheckVirtualTP()
       int ticket = OrderTicket();
       bool hit = false;
 
-      if(!ChartHasSettled())
-      {
-         double vtp = VirtualGetTP(ticket);
-         if(vtp == 0) continue;
-         if(OrderType() == OP_BUY  && candleClose >= vtp) hit = true;
-         if(OrderType() == OP_SELL && candleClose <= vtp) hit = true;
-      }
-      else
-      {
-         int tpBricks = VirtualGetTPBricks(ticket);
-         if(tpBricks == 0) continue;
-         int favorableBricks = CountFavorableBricksSinceEntry(OrderType(), OrderOpenTime());
-         hit = (favorableBricks >= tpBricks);
-      }
+      // PRICE-LEVEL ONLY -- see CheckVirtualSL()'s comment. The
+      // brick-count path this replaces had a SECOND, compounding bug
+      // at small RF scales: T1's TP at 0.5x (150pts = 0.75 bricks)
+      // integer-divided to tpBricks=0, which this EA's code treats as
+      // "no target, it's a runner" (the SAME sentinel used for an
+      // intentionally-uncapped leg) -- so T1 never took profit, and
+      // since CheckBreakEven() only fires once T1 closes, breakeven
+      // protection never engaged for that batch either. vtp==0 below
+      // is an unambiguous true "no target" check (a real price can
+      // never equal exactly 0), so this bug cannot recur.
+      double vtp = VirtualGetTP(ticket);
+      if(vtp == 0) continue;
+      if(OrderType() == OP_BUY  && candleClose >= vtp) hit = true;
+      if(OrderType() == OP_SELL && candleClose <= vtp) hit = true;
 
       if(hit && qCount < 10)
       {
@@ -1459,17 +1481,8 @@ void CheckVirtualTP()
       double cp = (OrderType() == OP_BUY) ? Bid : Ask;
       if(OrderClose(ticket, OrderLots(), cp, Slippage))
       {
-         if(!ChartHasSettled())
-         {
-            Print("EA: VTP hit (price fallback - chart not yet settled) - closed ticket=", ticket,
-                  " CandleClose=", candleClose, " VTP=", VirtualGetTP(ticket));
-         }
-         else
-         {
-            Print("EA: VTP hit (favorable brick count) - closed ticket=", ticket,
-                  " favorableBricksSinceEntry=", CountFavorableBricksSinceEntry(OrderType(), OrderOpenTime()),
-                  " target=", VirtualGetTPBricks(ticket), " closePrice=", cp);
-         }
+         Print("EA: VTP hit (price level, candle close) - closed ticket=", ticket,
+               " CandleClose=", candleClose, " VTP=", VirtualGetTP(ticket));
          VirtualRemove(ticket);
          RemoveKnownTicket(ticket);
       }
