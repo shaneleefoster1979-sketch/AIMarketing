@@ -57,14 +57,17 @@ def train_rf(dev_df) -> RandomForestRegressor:
     X, y = build_dataset(dev_df, points)
     print(f"  {X.shape[0]} rows, {X.shape[1]} columns")
 
-    # Back to the first version's full model (per user request) -- a
-    # tree-count/depth-constrained version was tried for MQL4 inline-
-    # array portability, but cost real accuracy (R^2 0.80 -> 0.30) and
-    # dragged results down. Resolved instead by exporting this full
-    # model to a DATA FILE the EA loads at startup (export_rf_entry_
-    # to_mql4.py) rather than shrinking the model to fit inline arrays,
-    # so there's no size/fidelity tradeoff to make at all.
-    model = RandomForestRegressor(n_estimators=400, max_depth=None, min_samples_leaf=5,
+    # Back to the first version's drawdown handling (per user request).
+    # Model size: depth is what actually drives prediction quality here,
+    # not tree count -- capping max_depth (the earlier attempt, to fit
+    # inline MQL4 arrays) cost real accuracy (R^2 0.80 -> 0.30). Cutting
+    # TREE COUNT instead, at the SAME unconstrained depth, barely moves
+    # R^2 at all (400 trees: 0.8002, 50 trees: 0.7978) while cutting the
+    # exported node count ~8x (676k -> 84k) -- exported to a DATA FILE
+    # the EA loads at startup (export_rf_entry_to_mql4.py), not inline
+    # arrays, so file size/load time was still the real constraint, just
+    # a far less punishing one than inline arrays would have been.
+    model = RandomForestRegressor(n_estimators=50, max_depth=None, min_samples_leaf=5,
                                    random_state=0, n_jobs=-1)
     model.fit(X, y)
 
