@@ -51,7 +51,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).parent))
 from real_renko_loader import load_real_renko
 from cci_generator import compute_cci
-from rc_period_sweep import load_multiperiod_dump, align_rc_period, load_period_col
+from pattern_mining_alignment import align_rc_period_exact, align_jerk_period_exact
 
 RAW_DIR = Path(__file__).parent / "data" / "raw"
 RENKO_FILE = RAW_DIR / "renko_ohlc_history.csv"
@@ -73,16 +73,17 @@ MIN_SAMPLES_HOLDOUT = 50         # same proportional reasoning for the final 20%
 
 def load_data() -> pd.DataFrame:
     renko = load_real_renko(RENKO_FILE)
+    renko = renko.sort_values("timestamp", kind="stable").reset_index(drop=True)
     renko = compute_cci(renko, period=CCI_PERIOD)
 
-    dump = load_multiperiod_dump(RC_MULTI_PERIOD_FILE)
-    renko_sorted = renko.sort_values("timestamp", kind="stable").reset_index(drop=True)
-    renko = align_rc_period(renko_sorted, dump, RC_PROXY_PERIOD)
-
-    jerk5 = load_period_col(JERK_MULTI_PERIOD_FILE, "jerk_p5")
-    left = renko.sort_values("timestamp", kind="stable").reset_index(drop=True)
-    right = jerk5.sort_values("timestamp", kind="stable").reset_index(drop=True)
-    renko = pd.merge_asof(left, right, on="timestamp", direction="backward")
+    # Exact per-brick positional alignment (not the old collapse-same-
+    # minute-clusters-then-backward-merge approach) -- see
+    # pattern_mining_alignment.py's module docstring for why that mattered:
+    # ~10% of all bricks share a timestamp with a sibling brick, and the
+    # old method silently gave every non-last brick in a cluster its
+    # sibling's RC/Jerk value instead of its own.
+    renko = align_rc_period_exact(renko, RC_MULTI_PERIOD_FILE, RC_PROXY_PERIOD)
+    renko = align_jerk_period_exact(renko, JERK_MULTI_PERIOD_FILE, "jerk_p5")
 
     usable = renko.dropna(subset=["rc_value", "jerk_value", "cci_value"]).sort_values(
         "timestamp", kind="stable").reset_index(drop=True)
