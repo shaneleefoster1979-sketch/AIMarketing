@@ -162,7 +162,21 @@ double GetLotSize(double stopDistancePrice)
    // account the risk-based size alone (2.42 lots) required more margin
    // (12,100) than the account had free, and every single trade attempt
    // failed silently from then on.
-   double marginPerLot = MarketInfo(Symbol(), MODE_MARGINREQUIRED);
+   //
+   // MODE_MARGINREQUIRED came back 0 on this broker/account (confirmed:
+   // the cap never engaged, still produced the exact same 2.42 lots every
+   // time after the first attempt at this fix) -- NOT usable here.
+   // Computed manually instead: for a pair whose base currency matches
+   // the account currency (USDJPY on a USD account), margin per lot =
+   // contract size / leverage, with no price conversion needed. Verified
+   // exactly against the Journal's own numbers: 100,000 / 20 leverage =
+   // 5,000/lot, and 2.42 lots * 5,000 = 12,100 -- matches the reported
+   // NewMargin exactly.
+   double contractSize = MarketInfo(Symbol(), MODE_LOTSIZE);
+   int    leverage      = AccountLeverage();
+   double marginPerLot  = MarketInfo(Symbol(), MODE_MARGINREQUIRED);
+   if(marginPerLot <= 0 && contractSize > 0 && leverage > 0)
+      marginPerLot = contractSize / (double)leverage;
    if(marginPerLot > 0)
    {
       double maxAffordableLots = (AccountFreeMargin() * 0.95) / marginPerLot;
