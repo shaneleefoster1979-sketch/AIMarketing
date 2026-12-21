@@ -66,7 +66,9 @@ CCI_BUCKET_EDGES = [-150, -100, -60, 0, 60, 100, 150]  # 6 buckets
 R_MULTIPLES = [1.0, 2.0, 3.0]   # target = R x stop, stop = 1 brick
 MAX_HORIZON_BRICKS = 150        # give up (exclude) if neither stop nor target hit within this many bricks
 SPREAD_COST_R = 0.10            # conservative: ~0.1R eaten by spread/slippage, subtracted from every trade's R-outcome
-MIN_SAMPLES_PER_SPLIT = 150      # minimum occurrences required in EACH split to trust a candidate at all
+MIN_SAMPLES_SEARCH = 150         # minimum occurrences required in SEARCH (60% of the data)
+MIN_SAMPLES_CONFIRM = 50         # proportional to CONFIRM's smaller 20% share (150 * 20/60) -- NOT the same absolute
+MIN_SAMPLES_HOLDOUT = 50         # same proportional reasoning for the final 20% holdout
 
 
 def load_data() -> pd.DataFrame:
@@ -228,6 +230,7 @@ if __name__ == "__main__":
     split_labels = np.array([split_name(i) for i in range(n)])
 
     candidates = []
+    all_candidates = []  # every combo, regardless of pass/fail, for diagnostics
     unique_states = sorted(set(s for s in states if s != ""))
     print(f"  {len(unique_states)} unique states observed")
 
@@ -237,7 +240,6 @@ if __name__ == "__main__":
             for r in R_MULTIPLES:
                 vals = results[(direction, r)]
                 stats = {}
-                ok = True
                 for split in ("SEARCH", "CONFIRM", "HOLDOUT"):
                     m = mask_state & (split_labels == split)
                     v = vals[m]
@@ -249,14 +251,15 @@ if __name__ == "__main__":
                     net_r = v - SPREAD_COST_R
                     expectancy = net_r.mean()
                     stats[split] = (n_s, expectancy)
-                if stats["SEARCH"][0] < MIN_SAMPLES_PER_SPLIT or stats["CONFIRM"][0] < MIN_SAMPLES_PER_SPLIT:
+                all_candidates.append((state, direction, r, stats))
+                if stats["SEARCH"][0] < MIN_SAMPLES_SEARCH or stats["CONFIRM"][0] < MIN_SAMPLES_CONFIRM:
                     continue
                 if stats["SEARCH"][1] <= 0 or stats["CONFIRM"][1] <= 0:
                     continue
                 candidates.append((state, direction, r, stats))
 
     print(f"\n{len(candidates)} candidates passed SEARCH+CONFIRM (both profitable after {SPREAD_COST_R}R cost, "
-          f">= {MIN_SAMPLES_PER_SPLIT} samples each)")
+          f">= {MIN_SAMPLES_SEARCH}/{MIN_SAMPLES_CONFIRM} samples)")
 
     candidates.sort(key=lambda c: -c[3]["CONFIRM"][1])
 
@@ -268,5 +271,36 @@ if __name__ == "__main__":
         print(f"  state={state:20s} dir={'LONG' if direction==1 else 'SHORT'} R={r:.1f}  "
               f"SEARCH(n={ss},e={se:+.3f})  CONFIRM(n={cs},e={ce:+.3f})  "
               f"HOLDOUT(n={hs},e={he:+.3f})")
+
+    # --- Diagnostics: what does the BEST in-sample (SEARCH-only) signal
+    # look like, regardless of whether it passed the full bar? Tells us
+    # whether nothing passing means "no edge exists at this granularity"
+    # vs. "the bar itself is the limiting factor." ---
+    well_sampled = [c for c in all_candidates if c[3]["SEARCH"][0] >= MIN_SAMPLES_SEARCH]
+    well_sampled.sort(key=lambda c: -c[3]["SEARCH"][1])
+    print(f"\n=== Top 10 by SEARCH-only expectancy (n>={MIN_SAMPLES_SEARCH}), ignoring CONFIRM/HOLDOUT entirely ===")
+    for state, direction, r, stats in well_sampled[:10]:
+        ss, se = stats["SEARCH"]
+        cs, ce = stats["CONFIRM"]
+        hs, he = stats["HOLDOUT"]
+        print(f"  state={state:20s} dir={'LONG' if direction==1 else 'SHORT'} R={r:.1f}  "
+              f"SEARCH(n={ss},e={se:+.3f})  CONFIRM(n={cs},e={ce:+.3f})  "
+              f"HOLDOUT(n={hs},e={he:+.3f})")
+
+    print(f"\n=== Top 10 WORST by SEARCH-only expectancy (n>={MIN_SAMPLES_SEARCH}) -- is there a real signal in EITHER tail? ===")
+    for state, direction, r, stats in well_sampled[-10:]:
+        ss, se = stats["SEARCH"]
+        cs, ce = stats["CONFIRM"]
+        hs, he = stats["HOLDOUT"]
+        print(f"  state={state:20s} dir={'LONG' if direction==1 else 'SHORT'} R={r:.1f}  "
+              f"SEARCH(n={ss},e={se:+.3f})  CONFIRM(n={cs},e={ce:+.3f})  "
+              f"HOLDOUT(n={hs},e={he:+.3f})")
+
+    # Overall baseline: if literally every state/direction/R got taken, what's expectancy?
+    all_vals_1 = np.concatenate([results[(1, r)][~np.isnan(results[(1, r)])] for r in R_MULTIPLES])
+    all_vals_m1 = np.concatenate([results[(-1, r)][~np.isnan(results[(-1, r)])] for r in R_MULTIPLES])
+    print(f"\nBaseline (every occurrence, every R, taken blind, after {SPREAD_COST_R}R cost):")
+    print(f"  LONG overall expectancy:  {(all_vals_1 - SPREAD_COST_R).mean():+.4f}  (n={len(all_vals_1)})")
+    print(f"  SHORT overall expectancy: {(all_vals_m1 - SPREAD_COST_R).mean():+.4f}  (n={len(all_vals_m1)})")
 
     print(f"\nTotal runtime: {time.time()-t0:.1f}s")

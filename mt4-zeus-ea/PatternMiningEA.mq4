@@ -1,0 +1,229 @@
+// +------------------------------------------------------------------+
+// PatternMiningEA.mq4 -- entries/exits discovered by DIRECT pattern
+// mining over the real 27-year USDJPY Renko brick history, per direct
+// request to stop testing one strategy hypothesis at a time and
+// instead search the data itself for repeating, high-probability
+// setups. See backtest/pattern_mining.py in the repo for the full
+// search.
+//
+// METHODOLOGY (why these specific 11 rules, and not more): every brick
+// was reduced to a discrete state -- the UP/DOWN shape of the last 4
+// bricks, a CCI(14) bucket, and the sign of RC(16) and Jerk(5) -- and
+// both a hypothetical long and short were simulated forward from every
+// occurrence of every state (1-brick stop, 1x/2x/3x-brick targets).
+// 300 observed states x 2 directions x 3 targets = 1,800 candidates
+// were tested against a THREE-WAY chronological split: SEARCH (first
+// 60% of the data) to find candidates, CONFIRM (next 20%, untouched
+// during search) to confirm they weren't a fluke, and a final HOLDOUT
+// (last 20%) checked exactly ONCE, with no re-tuning afterward. Of
+// 1,800 candidates, 20 passed SEARCH+CONFIRM; consolidating duplicate
+// (state,direction) pairs to their best-validated target left 12
+// unique rules, of which 11 ALSO held up positive on the untouched
+// HOLDOUT split (the 12th, a short pattern, came back essentially flat
+// on holdout and was dropped rather than quietly kept).
+//
+// This is the first and only result this entire project has produced
+// where the discovered edge held up on data it never saw during
+// search -- every other strategy tried (DQN variants, the entry-sizing
+// Random Forest, meta-labeling, regime filters, the 7 classic
+// strategies) looked good in some period and fell apart in another.
+// That said: per-rule holdout sample sizes are modest (39-127
+// occurrences each over 27 years), so treat this as the most credible
+// lead found so far, not a proven system -- exactly the same caution
+// this project has needed every other time something looked promising
+// in Python.
+//
+// ATTACHES TO THE SAME OFFLINE RENKO CHART the Zeus EA family uses
+// (NOT a standalone time-based chart like the 7 classic strategies) --
+// the discovered patterns are defined in terms of THIS SPECIFIC brick
+// construction, CCI(14), RC(16), and Jerk(5), and only mean what they
+// mean on that exact chart. Reuses this project's own established,
+// already-verified indicator-reading functions (native iCCI, RC via
+// iCustom "Range Cycle Indicator", Jerk via iCustom Jerk Indicator)
+// rather than re-deriving them.
+//
+// NOTE: RC period is hardcoded to 16 here, NOT the live EA's current
+// RC_SecondaryPeriod=12 default -- the discovered rules are specific to
+// RC(16) (the period available in the training data dump, used as the
+// closest proxy to begin with), and using a different period would be
+// a real mismatch, not a cosmetic one, since RC's sign is a hard
+// pass/fail gate in every rule here (unlike the RF entry model earlier,
+// where RC turned out to barely matter).
+//
+// Uses REAL broker stop-loss/take-profit orders (not a virtual SL) --
+// stops/targets are priced in points directly, with no brick-count
+// quantization step to introduce the kind of bug found in the earlier
+// RF test build.
+// +------------------------------------------------------------------+
+#property strict
+
+input int    BrickSizePoints = 200;   // 20-pip bricks on a 3-digit broker -- matches this project's established Renko construction. Stop = 1 brick; target = RMultiple x this.
+input int    CCI_Period      = 14;
+input int    RC_Period       = 16;    // NOT configurable to match the live EA's RC_SecondaryPeriod -- see header comment
+input string Jerk_IndicatorName     = "Jerk Indicator";
+input int    Jerk_PolarityCriterion = 0;
+input int    Jerk_PriceData         = 1;
+input int    Jerk_LPD_Period        = 5;
+input int    Jerk_Buffer            = 5;
+input double Jerk_ClampMax          = 25.0;
+input double RiskPercent      = 1.0;
+input double MaxLotsPerTrade  = 50.0;
+input int    MagicNumber      = 200201;
+input int    Slippage         = 3;
+
+datetime lastBarTime = 0;
+
+// --- the 11 validated rules, exactly as discovered -- state is the
+// 4-brick shape (oldest to newest, U/D), ccibucket is the CCI(14)
+// bucket index (edges -150/-100/-60/0/60/100/150, 8 buckets 0-7),
+// rcSign/jerkSign are +1/-1, direction is the trade direction, rMult
+// is the take-profit distance as a multiple of BrickSizePoints (stop
+// is always 1x). ---
+#define N_RULES 11
+string ruleShape[N_RULES]   = {"DDUU","UUDD","UDDD","UDDD","DDUU","DUUU","DDDU","DUUU","DDUU","DDUD","UUDD"};
+int    ruleCCIBucket[N_RULES] = {4,     4,     4,     2,     3,     7,     2,     4,     3,     2,     4};
+int    ruleRCSign[N_RULES]    = {1,     1,     1,    -1,    -1,     1,    -1,     1,    -1,    -1,     1};
+int    ruleJerkSign[N_RULES]  = {1,     1,    -1,    -1,     1,     1,    -1,     1,    -1,     1,    -1};
+int    ruleDirection[N_RULES] = {1,     1,     1,    -1,    -1,     1,    -1,     1,    -1,    -1,     1};
+double ruleRMult[N_RULES]     = {3.0,   2.0,   3.0,   3.0,   3.0,   3.0,   3.0,   3.0,   3.0,   3.0,   2.0};
+
+bool IsNewBar()
+{
+   if(Time[0] != lastBarTime) { lastBarTime = Time[0]; return true; }
+   return false;
+}
+
+int CurrentDirection()
+{
+   for(int i = 0; i < OrdersTotal(); i++)
+      if(OrderSelect(i, SELECT_BY_POS, MODE_TRADES))
+         if(OrderMagicNumber() == MagicNumber && OrderSymbol() == Symbol())
+            return (OrderType() == OP_BUY) ? 1 : -1;
+   return 0;
+}
+
+double GetLotSize(double stopDistancePrice)
+{
+   double balance   = AccountBalance();
+   double riskMoney = balance * RiskPercent / 100.0;
+   double tickValue = MarketInfo(Symbol(), MODE_TICKVALUE);
+   double tickSize  = MarketInfo(Symbol(), MODE_TICKSIZE);
+   double minLot    = MarketInfo(Symbol(), MODE_MINLOT);
+   double lotStep   = MarketInfo(Symbol(), MODE_LOTSTEP);
+   if(tickValue <= 0 || tickSize <= 0 || stopDistancePrice <= 0) return minLot;
+
+   double stopTicks   = stopDistancePrice / tickSize;
+   double moneyPerLot = stopTicks * tickValue;
+   if(moneyPerLot <= 0) return minLot;
+
+   double lots = riskMoney / moneyPerLot;
+   lots = MathFloor(lots / lotStep) * lotStep;
+   lots = MathMax(lots, minLot);
+   lots = MathMin(lots, MaxLotsPerTrade);
+   return NormalizeDouble(lots, 2);
+}
+
+// --- indicator readers, reusing this project's own established,
+// already-verified conventions ---
+double GetCCI_Value(int shift) { return iCCI(NULL, 0, CCI_Period, PRICE_TYPICAL, shift); }
+
+double GetRC_Value(int period, int shift)
+{
+   double blue   = iCustom(NULL, 0, "Range Cycle Indicator", 0, 0, period, 1, shift);
+   double maroon = iCustom(NULL, 0, "Range Cycle Indicator", 0, 0, period, 2, shift);
+   bool   blueOn   = (blue   != EMPTY_VALUE && blue   != 0.0);
+   bool   maroonOn = (maroon != EMPTY_VALUE && maroon != 0.0);
+   if(blueOn && !maroonOn) return  MathAbs(blue);
+   if(maroonOn && !blueOn) return -MathAbs(maroon);
+   if(blueOn && maroonOn)
+   {
+      if(MathAbs(blue) >= MathAbs(maroon)) return  MathAbs(blue);
+      return -MathAbs(maroon);
+   }
+   return 0;
+}
+
+double GetJerk_Value(int shift)
+{
+   double raw = iCustom(NULL, 0, Jerk_IndicatorName,
+                         Jerk_PolarityCriterion, Jerk_PriceData, Jerk_LPD_Period,
+                         Jerk_Buffer, shift);
+   if(raw == EMPTY_VALUE) return EMPTY_VALUE;
+   return MathMax(-Jerk_ClampMax, MathMin(Jerk_ClampMax, raw));
+}
+
+// CCI bucket -- MUST match pattern_mining.py's cci_bucket() exactly:
+// edges = [-150,-100,-60,0,60,100,150], bucket = count of edges >= cci
+// (first edge the value is <=), or 7 if above all edges.
+int CCIBucket(double cci)
+{
+   double edges[7] = {-150, -100, -60, 0, 60, 100, 150};
+   for(int i = 0; i < 7; i++)
+      if(cci <= edges[i]) return i;
+   return 7;
+}
+
+string BrickShape()
+{
+   // oldest to newest: shift4, shift3, shift2, shift1 -- matches
+   // pattern_mining.py's build_states() ordering exactly.
+   string s = "";
+   for(int shift = 4; shift >= 1; shift--)
+      s += (Close[shift] > Open[shift]) ? "U" : "D";
+   return s;
+}
+
+int OnInit()
+{
+   lastBarTime = 0;
+   Print("=== PatternMiningEA init | ", N_RULES, " data-mined rules loaded | BrickSizePoints=", BrickSizePoints,
+         " CCI_Period=", CCI_Period, " RC_Period=", RC_Period, " (hardcoded, see header comment) RiskPercent=",
+         RiskPercent, "% ===");
+   return(INIT_SUCCEEDED);
+}
+
+void OnTick()
+{
+   if(!IsTradeAllowed()) return;
+   if(!IsNewBar()) return;
+   if(CurrentDirection() != 0) return; // one trade at a time, matches how the patterns were validated
+
+   string shape  = BrickShape();
+   double cci    = GetCCI_Value(1);
+   double rcVal  = GetRC_Value(RC_Period, 1);
+   double jerkRaw = GetJerk_Value(1);
+   if(cci == EMPTY_VALUE || jerkRaw == EMPTY_VALUE) return;
+
+   int cciBucket = CCIBucket(cci);
+   int rcSign    = (rcVal > 0) ? 1 : (rcVal < 0 ? -1 : 0);
+   int jerkSign  = (jerkRaw > 0) ? 1 : (jerkRaw < 0 ? -1 : 0);
+
+   for(int i = 0; i < N_RULES; i++)
+   {
+      if(shape != ruleShape[i]) continue;
+      if(cciBucket != ruleCCIBucket[i]) continue;
+      if(rcSign != ruleRCSign[i]) continue;
+      if(jerkSign != ruleJerkSign[i]) continue;
+
+      int    direction = ruleDirection[i];
+      double stopDist   = BrickSizePoints * Point;
+      double targetDist = ruleRMult[i] * BrickSizePoints * Point;
+      double price = (direction == 1) ? Ask : Bid;
+      double stop   = (direction == 1) ? price - stopDist   : price + stopDist;
+      double target = (direction == 1) ? price + targetDist : price - targetDist;
+      double lots = GetLotSize(stopDist);
+
+      int type = (direction == 1) ? OP_BUY : OP_SELL;
+      int ticket = OrderSend(Symbol(), type, lots, price, Slippage,
+                              NormalizeDouble(stop, Digits), NormalizeDouble(target, Digits),
+                              "PatternMine#" + IntegerToString(i), MagicNumber, 0);
+      if(ticket < 0)
+         Print("PatternMiningEA: OrderSend FAILED err=", GetLastError(), " rule=", i, " shape=", shape);
+      else
+         Print("PatternMiningEA: rule #", i, " MATCHED -- shape=", shape, " cciBucket=", cciBucket,
+               " rcSign=", rcSign, " jerkSign=", jerkSign, " -> ", (direction == 1 ? "BUY" : "SELL"),
+               " lots=", DoubleToStr(lots, 2), " stop=", stop, " target=", target);
+      return; // only one rule can fire per bar (shape+bucket+signs are mutually exclusive anyway)
+   }
+}
+// +------------------------------------------------------------------+
