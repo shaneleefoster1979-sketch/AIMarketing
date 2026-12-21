@@ -106,6 +106,34 @@ def align_rc_period_exact(renko_df: pd.DataFrame, raw_dump_path: Path, period: i
     return out
 
 
+def align_cci_exact(renko_df: pd.DataFrame, raw_dump_path: Path,
+                     tz: str = "UTC", verbose: bool = True) -> pd.DataFrame:
+    """Aligns the real MT4 iCCI() ground-truth dump (CCI_HistoryDump.mq4)
+    onto renko_df the same exact-per-cluster way as RC/Jerk above. Cross-
+    checked once against cci_generator.compute_cci()'s from-scratch Python
+    formula on the fully-aligned 59,009-brick dataset: mean/median/max
+    abs diff of 2.5e-7/2.5e-7/5.0e-7 -- the formula was always correct,
+    every earlier "CCI mismatch" found via the Journal-log cross-check was
+    this alignment bug, not a formula bug. Using the real dump here anyway
+    (rather than compute_cci()) since it's now available and removes any
+    future doubt."""
+    df = pd.read_csv(raw_dump_path, sep=";")
+    df["timestamp"] = pd.to_datetime(df["timestamp"], format="%Y.%m.%d %H:%M", errors="coerce")
+    df = df.dropna(subset=["timestamp"])
+    df["timestamp"] = df["timestamp"].dt.tz_localize(tz)
+
+    sub = df[["timestamp", "cci"]].dropna(subset=["cci"]).rename(columns={"cci": "cci_value"})
+
+    values, n_exact, n_fallback, n_missing = _exact_then_fallback_merge(renko_df, sub, "cci_value")
+    out = renko_df.copy()
+    out["cci_value"] = values.values
+    if verbose:
+        total = len(out)
+        print(f"  CCI (real iCCI() ground truth) alignment: {n_exact}/{total} exact per-brick matches, "
+              f"{n_fallback} fell back to nearest-prior, {n_missing} still missing.")
+    return out
+
+
 def align_jerk_period_exact(renko_df: pd.DataFrame, raw_dump_path: Path, col: str,
                              tz: str = "UTC", verbose: bool = True) -> pd.DataFrame:
     """Like rc_period_sweep.load_period_col() + a merge, but with the same

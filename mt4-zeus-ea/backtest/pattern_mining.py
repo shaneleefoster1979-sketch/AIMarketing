@@ -50,15 +50,14 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent))
 from real_renko_loader import load_real_renko
-from cci_generator import compute_cci
-from pattern_mining_alignment import align_rc_period_exact, align_jerk_period_exact
+from pattern_mining_alignment import align_rc_period_exact, align_jerk_period_exact, align_cci_exact
 
 RAW_DIR = Path(__file__).parent / "data" / "raw"
 RENKO_FILE = RAW_DIR / "renko_ohlc_history.csv"
 RC_MULTI_PERIOD_FILE = RAW_DIR / "rc_history_multiperiod.csv"
 JERK_MULTI_PERIOD_FILE = RAW_DIR / "jerk_history_multiperiod.csv"
+CCI_HISTORY_FILE = RAW_DIR / "cci_history.csv"
 
-CCI_PERIOD = 14
 RC_PROXY_PERIOD = 16  # closest available period to the live EA's current RC(12) default -- same proxy convention used throughout this project
 
 BRICK_LOOKBACK = 4          # how many recent bricks' direction form the state's "shape"
@@ -74,16 +73,19 @@ MIN_SAMPLES_HOLDOUT = 50         # same proportional reasoning for the final 20%
 def load_data() -> pd.DataFrame:
     renko = load_real_renko(RENKO_FILE)
     renko = renko.sort_values("timestamp", kind="stable").reset_index(drop=True)
-    renko = compute_cci(renko, period=CCI_PERIOD)
 
     # Exact per-brick positional alignment (not the old collapse-same-
     # minute-clusters-then-backward-merge approach) -- see
     # pattern_mining_alignment.py's module docstring for why that mattered:
     # ~10% of all bricks share a timestamp with a sibling brick, and the
     # old method silently gave every non-last brick in a cluster its
-    # sibling's RC/Jerk value instead of its own.
+    # sibling's RC/Jerk/CCI value instead of its own. CCI now comes from
+    # the real MT4 iCCI() ground-truth dump rather than a Python
+    # recomputation (cross-checked once to agree to ~5e-7 on the fully
+    # aligned dataset -- the formula was never the problem, only alignment).
     renko = align_rc_period_exact(renko, RC_MULTI_PERIOD_FILE, RC_PROXY_PERIOD)
     renko = align_jerk_period_exact(renko, JERK_MULTI_PERIOD_FILE, "jerk_p5")
+    renko = align_cci_exact(renko, CCI_HISTORY_FILE)
 
     usable = renko.dropna(subset=["rc_value", "jerk_value", "cci_value"]).sort_values(
         "timestamp", kind="stable").reset_index(drop=True)

@@ -6,32 +6,51 @@
 // setups. See backtest/pattern_mining.py in the repo for the full
 // search.
 //
-// METHODOLOGY (why these specific 11 rules, and not more): every brick
+// METHODOLOGY (why these specific 35 rules, and not more): every brick
 // was reduced to a discrete state -- the UP/DOWN shape of the last 4
 // bricks, a CCI(14) bucket, and the sign of RC(16) and Jerk(5) -- and
 // both a hypothetical long and short were simulated forward from every
 // occurrence of every state (1-brick stop, 1x/2x/3x-brick targets).
-// 300 observed states x 2 directions x 3 targets = 1,800 candidates
-// were tested against a THREE-WAY chronological split: SEARCH (first
-// 60% of the data) to find candidates, CONFIRM (next 20%, untouched
-// during search) to confirm they weren't a fluke, and a final HOLDOUT
-// (last 20%) checked exactly ONCE, with no re-tuning afterward. Of
-// 1,800 candidates, 20 passed SEARCH+CONFIRM; consolidating duplicate
-// (state,direction) pairs to their best-validated target left 12
-// unique rules, of which 11 ALSO held up positive on the untouched
-// HOLDOUT split (the 12th, a short pattern, came back essentially flat
-// on holdout and was dropped rather than quietly kept).
+// 211 observed states x 2 directions x 3 targets were tested against a
+// THREE-WAY chronological split: SEARCH (first 60% of the data) to find
+// candidates, CONFIRM (next 20%, untouched during search) to confirm
+// they weren't a fluke, and a final HOLDOUT (last 20%) checked exactly
+// ONCE, with no re-tuning afterward. 92 candidates passed SEARCH+
+// CONFIRM; consolidating duplicate (state,direction) pairs to their
+// best-validated target left 37 unique rules, of which 35 ALSO held up
+// positive on the untouched HOLDOUT split (the other 2 came back
+// essentially flat/negative on holdout and were dropped).
+//
+// REVISION NOTE: an earlier 11-rule version of this file was shipped,
+// tested live, and came back catastrophic (97.66% max drawdown, win
+// rate at the mathematical noise floor). Root-caused via direct MT4
+// Journal-log cross-check to a real data-alignment bug, NOT a reversed
+// edge as first suspected: ~10% of all Renko bricks share a timestamp
+// with a sibling brick (multiple bricks can close within one minute),
+// and the training pipeline's RC/Jerk lookup collapsed each such
+// cluster to one value, silently giving non-last bricks in a cluster
+// their sibling's RC/Jerk reading instead of their own. Separately, a
+// computer restart regenerated the live offline Renko chart with ~30%
+// more real bricks than the stale snapshot the original rules were
+// mined on. Fixed both (see backtest/pattern_mining_alignment.py) and
+// re-ran the full search on a freshly-dumped, fully-verified dataset --
+// RC, Jerk, AND CCI (now sourced from a real MT4 iCCI() ground-truth
+// dump, not just a Python reimplementation) all get 100% exact
+// per-brick alignment, with CCI cross-checked to agree with the Python
+// formula to ~5e-7. These 35 rules are the result of that corrected
+// re-run, not the original.
 //
 // This is the first and only result this entire project has produced
 // where the discovered edge held up on data it never saw during
 // search -- every other strategy tried (DQN variants, the entry-sizing
 // Random Forest, meta-labeling, regime filters, the 7 classic
 // strategies) looked good in some period and fell apart in another.
-// That said: per-rule holdout sample sizes are modest (39-127
-// occurrences each over 27 years), so treat this as the most credible
-// lead found so far, not a proven system -- exactly the same caution
-// this project has needed every other time something looked promising
-// in Python.
+// That said: per-rule holdout sample sizes vary (52-381 occurrences
+// each over the usable ~28-year window), so treat this as the most
+// credible lead found so far, not a proven system -- exactly the same
+// caution this project has needed every other time something looked
+// promising in Python, and exactly the caution the ORIGINAL 11-rule
+// version of this file should have gotten before being trusted.
 //
 // ATTACHES TO THE SAME OFFLINE RENKO CHART the Zeus EA family uses
 // (NOT a standalone time-based chart like the 7 classic strategies) --
@@ -73,19 +92,28 @@ input int    Slippage         = 3;
 
 datetime lastBarTime = 0;
 
-// --- the 11 validated rules, exactly as discovered -- state is the
+// --- the 35 validated rules, exactly as discovered on the corrected,
+// fully-verified dataset (see REVISION NOTE above) -- state is the
 // 4-brick shape (oldest to newest, U/D), ccibucket is the CCI(14)
 // bucket index (edges -150/-100/-60/0/60/100/150, 8 buckets 0-7),
 // rcSign/jerkSign are +1/-1, direction is the trade direction, rMult
 // is the take-profit distance as a multiple of BrickSizePoints (stop
-// is always 1x). ---
-#define N_RULES 11
-string ruleShape[N_RULES]   = {"DDUU","UUDD","UDDD","UDDD","DDUU","DUUU","DDDU","DUUU","DDUU","DDUD","UUDD"};
-int    ruleCCIBucket[N_RULES] = {4,     4,     4,     2,     3,     7,     2,     4,     3,     2,     4};
-int    ruleRCSign[N_RULES]    = {1,     1,     1,    -1,    -1,     1,    -1,     1,    -1,    -1,     1};
-int    ruleJerkSign[N_RULES]  = {1,     1,    -1,    -1,     1,     1,    -1,     1,    -1,     1,    -1};
-int    ruleDirection[N_RULES] = {1,     1,     1,    -1,    -1,     1,    -1,     1,    -1,    -1,     1};
-double ruleRMult[N_RULES]     = {3.0,   2.0,   3.0,   3.0,   3.0,   3.0,   3.0,   3.0,   3.0,   3.0,   2.0};
+// is always 1x). Generated directly from backtest/pattern_rules.json
+// (not hand-transcribed) and cross-verified to reproduce the exact
+// same SEARCH/CONFIRM/HOLDOUT occurrence counts and expectancies as
+// the original mining run before being committed here. ---
+#define N_RULES 35
+string ruleShape[N_RULES] = {"UUUD", "DDUU", "UDDU", "UDDU", "DUUD", "UUUD", "DDDU", "DDDU", "DDDU", "UDDU", "UUUD", "DUUD", "DDDU", "DDDU", "UUUD", "DDDU", "UDDD", "UUUD", "UUDD", "DDUU", "UUUD", "DUUU", "UUDD", "DDUU", "UUUU", "DDDD", "UUDD", "UDDD", "UUDD", "UDDD", "DDUU", "DUUU", "DDUU", "DUUU", "UUDD"};
+
+int    ruleCCIBucket[N_RULES] = {4, 3, 4, 5, 3, 3, 4, 4, 2, 5, 6, 2, 1, 1, 5, 2, 3, 6, 3, 3, 4, 4, 3, 4, 4, 3, 4, 4, 4, 4, 3, 3, 6, 3, 5};
+
+int    ruleRCSign[N_RULES] = {-1, 1, 1, 1, -1, -1, 1, 1, -1, 1, 1, -1, -1, -1, 1, -1, -1, 1, -1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1, 1, -1, -1, 1, -1, 1};
+
+int    ruleJerkSign[N_RULES] = {-1, 1, 1, 1, -1, -1, 1, -1, -1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, -1, -1, 1, -1, 1, -1, 1, 1, -1, -1, 1, 1, 1, 1, -1, -1};
+
+int    ruleDirection[N_RULES] = {-1, 1, 1, 1, -1, -1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, -1, -1, -1, -1, 1, -1, 1, 1, -1, 1, 1, 1, 1, -1, -1, 1, -1, 1};
+
+double ruleRMult[N_RULES] = {3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 2.0, 3.0, 3.0, 2.0, 2.0, 3.0, 3.0, 2.0, 2.0, 3.0, 2.0, 3.0, 3.0, 1.0, 3.0, 2.0, 3.0, 3.0, 2.0, 3.0, 3.0, 3.0, 2.0, 3.0, 2.0, 2.0, 2.0, 2.0};
 
 bool IsNewBar()
 {
