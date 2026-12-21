@@ -78,7 +78,15 @@
 
 input int    BrickSizePoints = 200;   // 20-pip bricks on a 3-digit broker -- matches this project's established Renko construction. Stop = 1 brick; target = RMultiple x this.
 input int    CCI_Period      = 14;
-input int    RC_Period       = 16;    // NOT configurable to match the live EA's RC_SecondaryPeriod -- see header comment
+#define RC_Period 16    // a real #define, NOT an input -- see header comment. This was an `input int` before,
+                         // which meant Strategy Tester's own Inputs dialog could silently override the coded
+                         // default of 16 with whatever was last used for a different EA (confirmed: the last
+                         // three catastrophic live test results all actually ran with RC_Period=12, carried
+                         // over from testing the live ZeusAI.mq4, per the Strategy Tester report's own
+                         // Parameters line -- every one of these rules' rcSign check was being evaluated
+                         // against the WRONG RC period the entire time, explaining a persistently bad,
+                         // data-independent result across three completely different rule sets/datasets).
+                         // A #define cannot be overridden by the Inputs dialog, so this can't recur.
 input string Jerk_IndicatorName     = "Jerk Indicator";
 input int    Jerk_PolarityCriterion = 0;
 input int    Jerk_PriceData         = 1;
