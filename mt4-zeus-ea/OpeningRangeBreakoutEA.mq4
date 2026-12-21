@@ -34,6 +34,18 @@
 //   Session close: if CloseAtSessionEnd, any still-open position is
 //   force-closed at SessionEndHour:00 -- this is an intraday system by
 //   design, not a multi-day hold.
+//
+// UPDATE 2026-12-21: a real 2010-2026 Strategy Tester run showed the
+// entire net profit was concentrated in medium-width opening ranges,
+// while the NARROWEST quartile of ranges were a clear net loser
+// (-$16,085 total) -- and, because position size is sized against the
+// stop distance (the opposite side of the range), narrow ranges ALSO
+// got the LARGEST bets of any bucket. The lowest-quality setups were
+// getting the biggest size. MinRangeATRMultiple adds a floor: skip the
+// day entirely if the realized opening range is narrower than that
+// multiple of the current ATR, removing that loss-making, oversized-bet
+// bucket at the source rather than just capping position size after
+// the fact.
 // +------------------------------------------------------------------+
 #property strict
 
@@ -45,6 +57,8 @@ input bool   CloseAtSessionEnd  = true;
 input double TargetRMultiple    = 2.0;  // take-profit = this many multiples of the opening range's width
 input double RiskPercent        = 1.0;
 input double MaxLotsPerTrade    = 50.0;
+input int    ATR_Period         = 20;   // on THIS chart's own timeframe (e.g. M15), for the range-width filter below
+input double MinRangeATRMultiple = 0.5; // skip the day if the opening range is narrower than this many ATR units -- see UPDATE comment above
 input int    MagicNumber        = 200107;
 input int    Slippage           = 3;
 
@@ -176,7 +190,7 @@ int OnInit()
    tradedToday  = false;
    Print("=== OpeningRangeBreakoutEA init (WEAK/NEGATIVE EVIDENCE -- see header comment) | SessionStart=",
          SessionStartHour, ":", SessionStartMinute, " RangeMinutes=", OpeningRangeMinutes,
-         " TargetR=", TargetRMultiple, "x RiskPercent=", RiskPercent, "% ===");
+         " TargetR=", TargetRMultiple, "x RiskPercent=", RiskPercent, "% MinRangeATR=", MinRangeATRMultiple, "x ===");
    return(INIT_SUCCEEDED);
 }
 
@@ -212,6 +226,20 @@ void OnTick()
    if(!rangeDefined || tradedToday) return;
    if(rangeHigh <= 0 || rangeLow <= 0 || rangeHigh <= rangeLow) return;
    if(now.hour >= SessionEndHour) return; // don't open a fresh trade right before the close
+
+   // Minimum range-width filter -- see UPDATE comment in the header.
+   // Narrow ranges were both the worst-win-rate bucket AND, because
+   // position size is sized against the stop distance, the ones
+   // getting the LARGEST bets -- skip the day entirely rather than
+   // just capping size after the fact.
+   double atrNow = iATR(NULL, 0, ATR_Period, 1);
+   if(atrNow > 0 && (rangeHigh - rangeLow) < MinRangeATRMultiple * atrNow)
+   {
+      Print("OpeningRangeBreakoutEA: SKIPPING today -- range width ", DoubleToStr(rangeHigh - rangeLow, Digits),
+            " below floor ", DoubleToStr(MinRangeATRMultiple * atrNow, Digits), " (", MinRangeATRMultiple, "x ATR)");
+      tradedToday = true; // one decision per day, same as a normal entry/skip
+      return;
+   }
 
    if(Bid > rangeHigh)
    {

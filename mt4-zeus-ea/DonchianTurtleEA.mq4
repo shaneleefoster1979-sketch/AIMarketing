@@ -37,6 +37,21 @@
 // Uses REAL broker stop-loss orders (OrderModify/OrderSend with SL),
 // not a virtual SL -- no Renko brick-count quirks apply on a normal
 // time-based chart.
+//
+// UPDATE 2026-12-21 -- Last Trade Filter (UseLastTradeFilter): a real
+// 2010-2026 Strategy Tester run showed almost the ENTIRE 17-year net
+// profit came from a single year (2022's USDJPY rally), while several
+// other years were meaningfully net-negative (2017, 2018, 2024, 2025),
+// with streaks up to 40 consecutive losing trades -- the classic
+// whipsaw signature of a breakout entry firing repeatedly in a
+// non-trending market. The original Turtle rules had a documented
+// mechanism for exactly this: skip the next breakout entry in a
+// direction if the IMMEDIATELY PRECEDING trade in that same direction
+// was a winner (a winning breakout has likely already captured the
+// real move, so the next one in that direction is more likely a false
+// signal) -- forcing reliance on a slower confirmation instead. This
+// was left out of the first version for simplicity; it's a documented
+// part of the system, not an invented addition.
 // +------------------------------------------------------------------+
 #property strict
 
@@ -49,6 +64,7 @@ input double PyramidATRMultiple = 0.5;   // add another unit every this many ATR
 input int    MaxUnits           = 4;     // cap on pyramided units per direction (original Turtle cap)
 input bool   AllowLongs         = true;
 input bool   AllowShorts        = true;
+input bool   UseLastTradeFilter = true;  // skip the next breakout in a direction if the last closed trade in that SAME direction was a winner -- see UPDATE comment above
 input double MaxLotsPerUnit     = 50.0;
 input int    MagicNumber        = 200101;
 input int    Slippage           = 3;
@@ -58,6 +74,8 @@ datetime lastBarTime = 0;
 int    unitTicket[MAX_UNITS_TRACK];
 double unitEntryPrice[MAX_UNITS_TRACK];
 int    unitCount = 0;
+bool   skipNextEntryLong  = false; // Last Trade Filter state -- set true right after a winning long batch closes
+bool   skipNextEntryShort = false; // same, for shorts
 int    unitDirection = 0; // 0=flat, 1=long, -1=short
 
 bool IsNewBar()
@@ -143,6 +161,50 @@ void CloseAllUnits()
    RefreshUnitTracking();
 }
 
+// Last Trade Filter bookkeeping (UseLastTradeFilter). Units can close
+// two different ways -- the Donchian exit calling CloseAllUnits()
+// above, OR a unit's OWN broker-side stop hitting independently while
+// other units in the same batch stay open -- so this can't just hook
+// CloseAllUnits() alone; it has to notice ANY previously-open ticket
+// disappearing, accumulate that batch's realized result as units close
+// one by one, and only finalize (updating skipNextEntryLong/Short) once
+// the WHOLE batch (every unit) has gone flat. Called once per tick,
+// right after RefreshUnitTracking().
+int    prevTickets[MAX_UNITS_TRACK];
+int    prevTicketCount     = 0;
+double batchRunningResult  = 0;
+int    batchDirection      = 0;
+
+void TrackLastTradeFilter()
+{
+   for(int p = 0; p < prevTicketCount; p++)
+   {
+      int  t = prevTickets[p];
+      bool stillOpen = false;
+      for(int c = 0; c < unitCount; c++)
+         if(unitTicket[c] == t) { stillOpen = true; break; }
+      if(!stillOpen && OrderSelect(t, SELECT_BY_TICKET, MODE_HISTORY))
+         batchRunningResult += OrderProfit() + OrderSwap() + OrderCommission();
+   }
+
+   if(unitCount > 0) batchDirection = unitDirection;
+
+   if(prevTicketCount > 0 && unitCount == 0 && batchDirection != 0)
+   {
+      bool wasWin = (batchRunningResult > 0);
+      if(batchDirection == 1) skipNextEntryLong  = wasWin;
+      else                    skipNextEntryShort = wasWin;
+      Print("DonchianTurtleEA: batch fully closed, direction=", batchDirection,
+            " netResult=", DoubleToStr(batchRunningResult, 2), " -- Last Trade Filter will ",
+            (wasWin ? "SKIP" : "ALLOW"), " the next ", (batchDirection == 1 ? "long" : "short"), " breakout.");
+      batchRunningResult = 0;
+      batchDirection     = 0;
+   }
+
+   prevTicketCount = unitCount;
+   for(int c = 0; c < unitCount; c++) prevTickets[c] = unitTicket[c];
+}
+
 void OpenUnit(int direction, double atr)
 {
    double price = (direction == 1) ? Ask : Bid;
@@ -163,9 +225,16 @@ int OnInit()
 {
    lastBarTime = 0;
    RefreshUnitTracking();
+   skipNextEntryLong  = false;
+   skipNextEntryShort = false;
+   batchRunningResult = 0;
+   batchDirection     = 0;
+   prevTicketCount    = unitCount;
+   for(int c = 0; c < unitCount; c++) prevTickets[c] = unitTicket[c];
    Print("=== DonchianTurtleEA init | EntryPeriod=", EntryPeriod, " ExitPeriod=", ExitPeriod,
          " ATR_Period=", ATR_Period, " RiskPercent=", RiskPercent, "% StopATR=", StopATRMultiple,
-         "x PyramidATR=", PyramidATRMultiple, "x MaxUnits=", MaxUnits, " ===");
+         "x PyramidATR=", PyramidATRMultiple, "x MaxUnits=", MaxUnits,
+         " UseLastTradeFilter=", UseLastTradeFilter, " ===");
    return(INIT_SUCCEEDED);
 }
 
@@ -201,6 +270,11 @@ void OnTick()
       }
    }
 
+   // Last Trade Filter bookkeeping -- run right after this bar's exit
+   // decision (so a batch that just closed above is already reflected)
+   // and before this bar's entry decision reads the skip flags.
+   if(UseLastTradeFilter) TrackLastTradeFilter();
+
    // --- PYRAMID CHECK: add a unit if price has moved PyramidATRMultiple x ATR
    // further in the position's favor since the LAST unit's entry ---
    if(unitCount > 0 && unitCount < MaxUnits)
@@ -220,13 +294,31 @@ void OnTick()
 
       if(AllowLongs && entryHigh > 0 && High[1] > entryHigh)
       {
-         Print("DonchianTurtleEA: ENTRY long -- broke ", EntryPeriod, "-bar high ", entryHigh);
-         OpenUnit(1, atr);
+         if(UseLastTradeFilter && skipNextEntryLong)
+         {
+            Print("DonchianTurtleEA: Last Trade Filter SKIPPING long breakout at ", entryHigh,
+                  " (previous long batch was a winner).");
+            skipNextEntryLong = false; // the skip is used up either way
+         }
+         else
+         {
+            Print("DonchianTurtleEA: ENTRY long -- broke ", EntryPeriod, "-bar high ", entryHigh);
+            OpenUnit(1, atr);
+         }
       }
       else if(AllowShorts && entryLow > 0 && Low[1] < entryLow)
       {
-         Print("DonchianTurtleEA: ENTRY short -- broke ", EntryPeriod, "-bar low ", entryLow);
-         OpenUnit(-1, atr);
+         if(UseLastTradeFilter && skipNextEntryShort)
+         {
+            Print("DonchianTurtleEA: Last Trade Filter SKIPPING short breakout at ", entryLow,
+                  " (previous short batch was a winner).");
+            skipNextEntryShort = false;
+         }
+         else
+         {
+            Print("DonchianTurtleEA: ENTRY short -- broke ", EntryPeriod, "-bar low ", entryLow);
+            OpenUnit(-1, atr);
+         }
       }
    }
 }
