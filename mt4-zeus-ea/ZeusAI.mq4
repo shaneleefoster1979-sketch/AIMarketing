@@ -1852,10 +1852,10 @@ void OnTick()
    // ================================================================
    if(!ManualUnlocked && CountTrades() == 0)
    {
-      if(BypassRenkoResetGate)
+      if(BypassRenkoResetGate || IsTesting())
       {
          ManualUnlocked = true;
-         Print("EA: Renko-reset gate BYPASSED (tester flag on).");
+         Print("EA: Renko-reset gate BYPASSED (", (IsTesting() ? "Strategy Tester detected" : "tester flag on"), ").");
       }
       else if(FileIsExist(UNLOCK_FLAG, FILE_COMMON))
       {
