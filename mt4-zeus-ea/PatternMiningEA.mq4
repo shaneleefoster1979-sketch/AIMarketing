@@ -153,6 +153,22 @@ double GetLotSize(double stopDistancePrice)
    if(moneyPerLot <= 0) return minLot;
 
    double lots = riskMoney / moneyPerLot;
+
+   // Cap to what the account can actually margin, so a RiskPercent that's
+   // too aggressive for the account size degrades to the largest
+   // affordable size instead of silently failing every OrderSend (err=134
+   // ERR_NOT_ENOUGH_MONEY) for the rest of the test/run -- confirmed this
+   // is a real failure mode, not user error: at 3% risk on a $10,000
+   // account the risk-based size alone (2.42 lots) required more margin
+   // (12,100) than the account had free, and every single trade attempt
+   // failed silently from then on.
+   double marginPerLot = MarketInfo(Symbol(), MODE_MARGINREQUIRED);
+   if(marginPerLot > 0)
+   {
+      double maxAffordableLots = (AccountFreeMargin() * 0.95) / marginPerLot;
+      lots = MathMin(lots, maxAffordableLots);
+   }
+
    lots = MathFloor(lots / lotStep) * lotStep;
    lots = MathMax(lots, minLot);
    lots = MathMin(lots, MaxLotsPerTrade);
