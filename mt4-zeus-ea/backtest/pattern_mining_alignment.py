@@ -80,7 +80,7 @@ def _exact_then_fallback_merge(renko_df: pd.DataFrame, sub: pd.DataFrame, value_
 
 
 def align_rc_period_exact(renko_df: pd.DataFrame, raw_dump_path: Path, period: int,
-                           tz: str = "UTC", verbose: bool = True) -> pd.DataFrame:
+                           tz: str = "UTC", verbose: bool = True, out_col: str = "rc_value") -> pd.DataFrame:
     """Like rc_period_sweep.align_rc_period(), but reads the RAW dump file
     itself (not the pre-deduplicated load_multiperiod_dump() output) and
     does the exact per-cluster positional merge described above."""
@@ -94,11 +94,11 @@ def align_rc_period_exact(renko_df: pd.DataFrame, raw_dump_path: Path, period: i
     maroon = df[maroon_col].where(df[maroon_col] != RC_EMPTY_SENTINEL, np.nan)
     rc_value = np.where(blue.fillna(0) != 0, blue, np.where(maroon.fillna(0) != 0, maroon, np.nan))
 
-    sub = pd.DataFrame({"timestamp": df["timestamp"], "rc_value": rc_value}).dropna(subset=["rc_value"])
+    sub = pd.DataFrame({"timestamp": df["timestamp"], out_col: rc_value}).dropna(subset=[out_col])
 
-    values, n_exact, n_fallback, n_missing = _exact_then_fallback_merge(renko_df, sub, "rc_value")
+    values, n_exact, n_fallback, n_missing = _exact_then_fallback_merge(renko_df, sub, out_col)
     out = renko_df.copy()
-    out["rc_value"] = values.values
+    out[out_col] = values.values
     if verbose:
         total = len(out)
         print(f"  RC(period={period}) alignment: {n_exact}/{total} exact per-brick matches, "
