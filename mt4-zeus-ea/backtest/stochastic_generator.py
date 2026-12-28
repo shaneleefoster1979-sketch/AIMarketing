@@ -86,3 +86,16 @@ def stoch_allows_direction_inverted(direction: int, stoch_k) -> bool:
     if direction == -1:
         return stoch_k < 50
     return False
+
+
+def stoch_bucket(stoch_k: float) -> int:
+    """4 buckets -- oversold/lower-mid/upper-mid/overbought -- standard
+    20/50/80 convention, richer than a single +-1 sign (mirrors
+    cci_bucket()'s/bb_bucket()'s edge-based convention)."""
+    edges = [20.0, 50.0, 80.0]
+    if pd.isna(stoch_k):
+        return -1
+    for i, edge in enumerate(edges):
+        if stoch_k <= edge:
+            return i
+    return len(edges)
