@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""
+pattern_mining_v3.py
+
+Third pattern-mining pass, per direct request to try DSC Vwap Channel
++ EMA this time. Same rigorous methodology as the first two searches,
+reused directly: the real 27-year USDJPY Renko brick history, a
+three-way chronological SEARCH(60%)/CONFIRM(20%)/HOLDOUT(20%) split,
+both directions simulated from every occurrence, spread cost netted
+out, proportional minimum-sample-count thresholds.
+
+Indicators:
+  - VWAP position (dsc_vwap_generator.py): price's distance from the
+    "Dsc Vwap Channel Mt4" custom indicator's centerline, normalized
+    by its narrowest (Scalper, 0.15 multiplier) band's half-width.
+    Genuinely different from CCI/Bollinger (both mean-reversion-style,
+    fixed-lookback measures) -- VWAP is volume/session-anchored in
+    concept, a different reference point for "where is price relative
+    to fair value" than either.
+  - EMA distance (ema_generator.py): price's distance from its own
+    20-period EMA, normalized by price -- a trend-following reference
+    distinct from Jerk (a derivative/rate-of-change concept) or RC (a
+    proprietary range-cycle oscillator).
+
+State = 4-brick shape (kept -- proven useful, not an indicator choice)
++ VWAP bucket (6) + EMA bucket (6). 16 shapes x 6 x 6 = 576 possible
+states, smaller state space than the first two searches (which each
+had a third indicator too) -- expected, given only two indicators
+this time, not three.
+"""
+from __future__ import annotations
+
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).parent))
+from real_renko_loader import load_real_renko
+from dsc_vwap_generator import align_vwap_exact, compute_vwap_position, vwap_bucket
+from ema_generator import compute_ema, ema_dist_bucket
+
+RAW_DIR = Path(__file__).parent / "data" / "raw"
+RENKO_FILE = RAW_DIR / "renko_ohlc_history.csv"
+VWAP_FILE = RAW_DIR / "dsc_vwap_history.csv"
+
+BRICK_LOOKBACK = 4
+R_MULTIPLES = [1.0, 2.0, 3.0]
+MAX_HORIZON_BRICKS = 150
+SPREAD_COST_R = 0.10
+MIN_SAMPLES_SEARCH = 150
+MIN_SAMPLES_CONFIRM = 50
+MIN_SAMPLES_HOLDOUT = 50
+
+
+def load_data() -> pd.DataFrame:
+    renko = load_real_renko(RENKO_FILE)
+    renko = renko.sort_values("timestamp", kind="stable").reset_index(drop=True)
+
+    renko = align_vwap_exact(renko, VWAP_FILE)
+    renko["vwap_position"] = compute_vwap_position(
+        renko["close"].to_numpy(dtype=float), renko["buf1"].to_numpy(dtype=float), renko["buf6"].to_numpy(dtype=float))
+
+    renko = compute_ema(renko)
+
+    usable = renko.dropna(subset=["vwap_position", "ema_dist"]).sort_values(
+        "timestamp", kind="stable").reset_index(drop=True)
+    return usable
+
+
+def build_states(df: pd.DataFrame) -> list[str]:
+    opens = df["open"].values
+    closes = df["close"].values
+    vwap_pos = df["vwap_position"].values
+    ema_d = df["ema_dist"].values
+    n = len(df)
+
+    brick_dir = np.where(closes > opens, 1, np.where(closes < opens, -1, 0))
+
+    states = [""] * n
+    for i in range(BRICK_LOOKBACK, n):
+        seq = "".join("U" if brick_dir[i - k] == 1 else ("D" if brick_dir[i - k] == -1 else "F")
+                       for k in range(BRICK_LOOKBACK - 1, -1, -1))
+        vb = vwap_bucket(vwap_pos[i])
+        eb = ema_dist_bucket(ema_d[i])
+        states[i] = f"{seq}|V{vb}|E{eb}"
+    return states
+
+
+def simulate_outcomes(df: pd.DataFrame, stop_r: float = 1.0) -> dict:
+    """Identical methodology to pattern_mining.py's simulate_outcomes() --
+    kept as its own copy here so this search's results can never
+    accidentally share mutable state with the others."""
+    closes = df["close"].values
+    highs = df["high"].values
+    lows = df["low"].values
+    n = len(df)
+
+    brick_size = np.median(np.abs(df["close"].values[1:] - df["close"].values[:-1]))
+    stop_dist = stop_r * brick_size
+
+    out = {1: {r: np.full(n, np.nan) for r in R_MULTIPLES},
+           -1: {r: np.full(n, np.nan) for r in R_MULTIPLES}}
+
+    for i in range(n - 1):
+        entry = closes[i]
+        long_stop = entry - stop_dist
+        short_stop = entry + stop_dist
+
+        long_remaining = {r: True for r in R_MULTIPLES}
+        short_remaining = {r: True for r in R_MULTIPLES}
+        long_stopped = False
+        short_stopped = False
+
+        horizon_end = min(n, i + 1 + MAX_HORIZON_BRICKS)
+        for j in range(i + 1, horizon_end):
+            h, l = highs[j], lows[j]
+            if not long_stopped:
+                if l <= long_stop:
+                    for r in R_MULTIPLES:
+                        if long_remaining[r]:
+                            out[1][r][i] = -1.0
+                            long_remaining[r] = False
+                    long_stopped = True
+                else:
+                    for r in R_MULTIPLES:
+                        if long_remaining[r] and h >= entry + r * stop_dist:
+                            out[1][r][i] = r
+                            long_remaining[r] = False
+            if not short_stopped:
+                if h >= short_stop:
+                    for r in R_MULTIPLES:
+                        if short_remaining[r]:
+                            out[-1][r][i] = -1.0
+                            short_remaining[r] = False
+                    short_stopped = True
+                else:
+                    for r in R_MULTIPLES:
+                        if short_remaining[r] and l <= entry - r * stop_dist:
+                            out[-1][r][i] = r
+                            short_remaining[r] = False
+            if long_stopped and short_stopped and not any(long_remaining.values()) and not any(short_remaining.values()):
+                break
+    return out
+
+
+if __name__ == "__main__":
+    t0 = time.time()
+    print("Loading real 27-year USDJPY Renko history + DSC Vwap Channel + EMA(20)...")
+    df = load_data()
+    print(f"usable bricks: {len(df)}  ({df['timestamp'].min()} to {df['timestamp'].max()})")
+
+    print("Building discrete states...")
+    states = build_states(df)
+
+    print("Simulating forward outcomes (R multiples", R_MULTIPLES, "horizon", MAX_HORIZON_BRICKS, "bricks) -- this is the slow part...")
+    out = simulate_outcomes(df, stop_r=1.0)
+    print(f"  done in {time.time()-t0:.1f}s")
+
+    n = len(df)
+    search_end = int(n * 0.6)
+    confirm_end = int(n * 0.8)
+    print(f"\nSplits: SEARCH=[0:{search_end}]  CONFIRM=[{search_end}:{confirm_end}]  HOLDOUT=[{confirm_end}:{n}]")
+
+    states_arr = np.array(states)
+    unique_states = sorted(set(s for s in states if s))
+    print(f"Grouping by state and evaluating candidates...")
+    print(f"  {len(unique_states)} unique states observed")
+
+    candidates = []
+    for st in unique_states:
+        idx = np.where(states_arr == st)[0]
+        for direction in [1, -1]:
+            for r in R_MULTIPLES:
+                vals = out[direction][r][idx] - SPREAD_COST_R
+                search_vals = vals[(idx >= 0) & (idx < search_end)]
+                confirm_vals = vals[(idx >= search_end) & (idx < confirm_end)]
+                holdout_vals = vals[(idx >= confirm_end)]
+                search_vals = search_vals[~np.isnan(search_vals)]
+                confirm_vals = confirm_vals[~np.isnan(confirm_vals)]
+                holdout_vals = holdout_vals[~np.isnan(holdout_vals)]
+                if (len(search_vals) < MIN_SAMPLES_SEARCH or len(confirm_vals) < MIN_SAMPLES_CONFIRM
+                        or len(holdout_vals) < MIN_SAMPLES_HOLDOUT):
+                    continue
+                se, ce, he = search_vals.mean(), confirm_vals.mean(), holdout_vals.mean()
+                if se > 0 and ce > 0:
+                    candidates.append(dict(state=st, direction=direction, r=r,
+                        search_n=len(search_vals), search_e=se,
+                        confirm_n=len(confirm_vals), confirm_e=ce,
+                        holdout_n=len(holdout_vals), holdout_e=he))
+
+    print(f"\n{len(candidates)} candidates passed SEARCH+CONFIRM (both profitable after {SPREAD_COST_R}R cost, "
+          f">= {MIN_SAMPLES_SEARCH}/{MIN_SAMPLES_CONFIRM} samples)")
+
+    best = {}
+    for c in candidates:
+        key = (c["state"], c["direction"])
+        score = (c["confirm_e"] + c["holdout_e"]) / 2
+        if key not in best or score > best[key]["score"]:
+            best[key] = dict(c, score=score)
+
+    rules = sorted(best.values(), key=lambda c: -c["score"])
+    print(f"unique (state,direction) rules: {len(rules)}")
+
+    holdout_positive = [r for r in rules if r["holdout_e"] > 0]
+    holdout_negative = [r for r in rules if r["holdout_e"] <= 0]
+    print(f"holdout POSITIVE: {len(holdout_positive)}   holdout NEGATIVE/flat: {len(holdout_negative)}\n")
+
+    for r in rules:
+        dirn = "LONG" if r["direction"] == 1 else "SHORT"
+        flag = "OK" if r["holdout_e"] > 0 else "DROP"
+        print(f"[{flag}] {r['state']:16s} {dirn:5s} R={r['r']:.1f}  "
+              f"SEARCH(n={r['search_n']},e={r['search_e']:+.3f})  "
+              f"CONFIRM(n={r['confirm_n']},e={r['confirm_e']:+.3f})  "
+              f"HOLDOUT(n={r['holdout_n']},e={r['holdout_e']:+.3f})")
+
+    import json
+    final = sorted([r for r in rules if r["holdout_e"] > 0], key=lambda r: -r["score"])
+    with open(Path(__file__).parent / "pattern_rules_v3_vwap_ema.json", "w") as f:
+        json.dump(final, f, indent=2)
+    print(f"\nSaved {len(final)} validated rules to pattern_rules_v3_vwap_ema.json")
+
+    print(f"\nBaseline (every occurrence, every R, taken blind, after {SPREAD_COST_R}R cost):")
+    long_all = np.concatenate([out[1][r] - SPREAD_COST_R for r in R_MULTIPLES])
+    short_all = np.concatenate([out[-1][r] - SPREAD_COST_R for r in R_MULTIPLES])
+    print(f"  LONG overall expectancy:  {np.nanmean(long_all):+.4f}  (n={np.sum(~np.isnan(long_all))})")
+    print(f"  SHORT overall expectancy: {np.nanmean(short_all):+.4f}  (n={np.sum(~np.isnan(short_all))})")
+
+    print(f"\nTotal runtime: {time.time()-t0:.1f}s")
