@@ -78,19 +78,20 @@ H4_MA_PERIOD = 50      # matches ZeusAI_H4TrendFilter.mq4's H4_MA_Period default
 FEATURE_NAMES = ["cci_value", "rc_now", "jerk_now", "h4_dist"]
 
 
-def build_h4_trend(m1_path: Path) -> pd.DataFrame:
+def build_h4_trend(m1_path: Path, ma_period: int = H4_MA_PERIOD) -> pd.DataFrame:
     """Real H4 candles resampled from real M1 OHLC data -- genuinely
     independent of the Renko brick series, not a proxy. h4_dist is the
-    H4 close's distance from its own H4_MA_PERIOD SMA, normalized by
+    H4 close's distance from its own ma_period-bar SMA, normalized by
     the MA value (a signed, continuous version of the live EA's binary
-    H4_TrendDir -- richer signal for a classifier than a hard +1/-1)."""
+    H4_TrendDir -- richer signal for a classifier than a hard +1/-1).
+    ma_period defaults to H4_MA_PERIOD but is overridable for sweeps."""
     m1 = pd.read_csv(m1_path, header=None,
                       names=["date", "time", "open", "high", "low", "close", "volume"])
     m1["timestamp"] = pd.to_datetime(m1["date"] + " " + m1["time"], format="%Y.%m.%d %H:%M")
     m1 = m1.sort_values("timestamp").set_index("timestamp")
 
     h4 = m1.resample("4h").agg({"close": "last"}).dropna()
-    h4["ma"] = h4["close"].rolling(H4_MA_PERIOD).mean()
+    h4["ma"] = h4["close"].rolling(ma_period).mean()
     h4 = h4.dropna(subset=["ma"])
     h4["h4_dist"] = (h4["close"] - h4["ma"]) / h4["ma"]
     # the H4 bar's CLOSE TIME (start + 4h) is when it actually finishes

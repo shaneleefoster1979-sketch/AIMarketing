@@ -86,14 +86,16 @@ RC96_PERIOD = 96
 FEATURE_NAMES = ["rule_idx", "cci_value", "jerk_value", "rc96_value", "h4_dist", "brick_pace"]
 
 
-def load_full_dataset() -> pd.DataFrame:
+def load_full_dataset(h4_ma_period: int = None) -> pd.DataFrame:
     """pattern_mining.load_data()'s already-100%-verified 59,009-brick
     series, plus RC(96) (a second, independent RC period) and real H4
-    trend distance layered on top with the same exact-alignment method."""
+    trend distance layered on top with the same exact-alignment method.
+    h4_ma_period overrides H4 feature's moving-average period (default:
+    build_h4_trend's own default, 50) -- used by the H4_MA_Period sweep."""
     df = load_data()
     df = align_rc_period_exact(df, RC_MULTI_PERIOD_FILE, RC96_PERIOD, out_col="rc96_value")
 
-    h4 = build_h4_trend(M1_FILE)
+    h4 = build_h4_trend(M1_FILE) if h4_ma_period is None else build_h4_trend(M1_FILE, ma_period=h4_ma_period)
     df = pd.merge_asof(df, h4, on="timestamp", direction="backward",
                         tolerance=pd.Timedelta(hours=60))
 
