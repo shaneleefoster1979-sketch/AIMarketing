@@ -87,7 +87,18 @@ input string MinHistoryDate      = "2000.01.01"; // M1 bars before this date are
                                                    // time needed to write it out far past what a 1-second timer cycle can
                                                    // reliably finish, repeatedly choking at the same point. 2000.01.01 is
                                                    // safely after the known-good real history starts (~1999.03.08).
-input int    LiveRefreshSeconds  = 1;     // how often the still-forming brick's live price is pushed to the chart
+input int    LiveRefreshSeconds  = 60;    // how often the still-forming brick's live price is pushed to the chart.
+                                           // WriteHistoryFile() rewrites the ENTIRE confirmed brick history every call
+                                           // (version header + every record, 5 separate small disk writes each) just
+                                           // to refresh the trailing live-bar preview -- at ~46,000+ real bricks that
+                                           // is a LOT of tiny I/O calls, plausibly enough to take longer than the old
+                                           // 1-second default, which would make the NEXT tick truncate and restart the
+                                           // write before it ever finished -- exactly the "grows, resets to 0, stuck at
+                                           // the same point" symptom a live user reported. Trading decisions only ever
+                                           // depend on CONFIRMED bricks (written immediately the moment one forms, via
+                                           // CatchUpFromBookmark()), never on this live preview, so trading correctness
+                                           // does not depend on this value -- only how often the still-forming brick's
+                                           // look on the chart visually updates.
 input bool   SignalRenkoReady    = true;  // write ZeusAI.mq4's "renko_ready.txt" unlock flag after every full rebuild -- replaces the old manual "Renko Reset script" step
 input bool   VerboseLog          = true;
 
@@ -140,6 +151,9 @@ string   g_targetSymbol      = "";
 datetime g_minHistoryDate    = 0;   // parsed from MinHistoryDate at OnInit() -- see that input's comment
 string   g_histFileName      = "";
 double   g_livePrice         = 0;   // latest tick price, updated every tick -- drives the still-forming brick shown live
+bool     g_writeInProgress   = false; // defensive guard: never let a second WriteHistoryFile() call (e.g. from
+                                       // OnTimer() while CatchUpFromBookmark() triggered one too) truncate a file a
+                                       // still-running write is partway through writing
 
 int OnInit()
 {
@@ -477,10 +491,19 @@ void AppendBrick(datetime barTime, double o, double h, double l, double c)
 //+------------------------------------------------------------------+
 void WriteHistoryFile()
 {
+   if(g_writeInProgress)
+   {
+      if(VerboseLog)
+         Print("RenkoChartBuilder: skipped a re-entrant WriteHistoryFile() call -- one is already in progress.");
+      return;
+   }
+   g_writeInProgress = true;
+
    int h = FileOpenHistory(g_histFileName, FILE_BIN | FILE_WRITE);
    if(h == INVALID_HANDLE)
    {
       Print("RenkoChartBuilder: FileOpenHistory(", g_histFileName, ") failed, err=", GetLastError());
+      g_writeInProgress = false;
       return;
    }
 
@@ -532,6 +555,7 @@ void WriteHistoryFile()
    FileClose(h);
 
    RefreshOfflineChart();
+   g_writeInProgress = false;
 }
 
 //+------------------------------------------------------------------+
