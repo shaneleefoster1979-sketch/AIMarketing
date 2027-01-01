@@ -183,27 +183,51 @@ void OnDeinit(const int reason)
 // Pushes the currently-forming brick's live price to the chart every
 // LiveRefreshSeconds -- see the note on WriteHistoryFile()/RefreshOfflineChart()
 // for why this is needed instead of only writing on confirmed bricks.
+//
+// ALSO independently re-checks the incremental bookmark here, not just
+// in OnCalculate(). Found via direct evidence (a user's chart silently
+// frozen 3+ weeks while the real M1 feed was current): g_lastProcessedTime
+// = Time[1] is set UNCONDITIONALLY after RebuildFromScratch()'s main
+// loop, regardless of whether that loop -- which walks potentially
+// hundreds of thousands of M1 bars, one ArrayResize() per brick, no
+// batching -- actually finished. If it's ever interrupted or just very
+// slow, the bookmark still falsely claims "caught up to now", and
+// OnCalculate()'s own catch-up check (Time[1]==g_lastProcessedTime)
+// would then short-circuit forever with no error ever printed. This
+// timer tick is a second, independent path to notice and self-heal
+// that exact situation, since it fires on a fixed schedule rather than
+// depending on OnCalculate() being invoked at all.
 void OnTimer()
 {
    if(!g_haveBaseline)
       return;
    g_livePrice = Bid;
+
+   if(Time[1] != g_lastProcessedTime)
+   {
+      if(VerboseLog)
+         Print("RenkoChartBuilder: timer detected the bookmark has fallen behind real M1 data ",
+               "(bookmark=", TimeToStr(g_lastProcessedTime, TIME_DATE|TIME_MINUTES),
+               ", latest closed M1 bar=", TimeToStr(Time[1], TIME_DATE|TIME_MINUTES),
+               ") -- catching up now.");
+      CatchUpFromBookmark();
+   }
+
    WriteHistoryFile();
 }
 
-int OnCalculate(const int rates_total, const int prev_calculated, const datetime &time[],
-                const double &open[], const double &high[], const double &low[],
-                const double &close[], const long &tick_volume[], const long &volume[],
-                const int &spread[])
+// Shared by OnCalculate() (the normal, event-driven path) and OnTimer()'s
+// independent staleness self-check (see its own comment for why that
+// backstop exists). Collects every newly closed M1 bar since
+// g_lastProcessedTime and folds it into the brick series; falls back to
+// a full RebuildFromScratch() if the bookmark itself can't be found in
+// the currently-loaded history window at all. Writes the history file
+// itself whenever it actually advances anything, so callers don't need
+// to duplicate that.
+void CatchUpFromBookmark()
 {
-   g_livePrice = Bid;
-
-   // Deliberately ignore the OnCalculate() array parameters and use the
-   // classic MQL4 series arrays instead (Time[]/Open[]/.../Close[]), same
-   // convention ZeusAI.mq4 already uses -- shift 1 is the last FULLY
-   // CLOSED M1 bar, shift 0 is still forming and is never processed.
    if(Time[1] == g_lastProcessedTime)
-      return(rates_total);
+      return;
 
    int countBefore = ArraySize(BrickClose);
 
@@ -232,7 +256,7 @@ int OnCalculate(const int rates_total, const int prev_calculated, const datetime
          Print("RenkoChartBuilder: lost incremental bookmark, doing a full rebuild.");
       RebuildFromScratch();
       WriteHistoryFile();
-      return(rates_total);
+      return;
    }
 
    oldest--; // step past the already-processed bookmark bar itself
@@ -249,6 +273,20 @@ int OnCalculate(const int rates_total, const int prev_calculated, const datetime
          Print("RenkoChartBuilder: ", ArraySize(BrickClose) - countBefore,
                " new brick(s), total=", ArraySize(BrickClose));
    }
+}
+
+int OnCalculate(const int rates_total, const int prev_calculated, const datetime &time[],
+                const double &open[], const double &high[], const double &low[],
+                const double &close[], const long &tick_volume[], const long &volume[],
+                const int &spread[])
+{
+   g_livePrice = Bid;
+
+   // Deliberately ignores the OnCalculate() array parameters and uses the
+   // classic MQL4 series arrays instead (Time[]/Open[]/.../Close[]), same
+   // convention ZeusAI.mq4 already uses -- shift 1 is the last FULLY
+   // CLOSED M1 bar, shift 0 is still forming and is never processed.
+   CatchUpFromBookmark();
 
    return(rates_total);
 }
@@ -384,11 +422,18 @@ void AppendBrick(datetime barTime, double o, double h, double l, double c)
    if(n > 0 && stamp <= BrickTime[n - 1])
       stamp = BrickTime[n - 1] + 1;
 
-   ArrayResize(BrickTime,  n + 1);
-   ArrayResize(BrickOpen,  n + 1);
-   ArrayResize(BrickHigh,  n + 1);
-   ArrayResize(BrickLow,   n + 1);
-   ArrayResize(BrickClose, n + 1);
+   // reserve_size=2000 pre-allocates extra capacity so most appends don't
+   // force a real reallocation -- ArraySize() still reports n+1 exactly,
+   // this only changes how often the underlying buffer actually grows.
+   // Matters here specifically because a full RebuildFromScratch() walks
+   // potentially hundreds of thousands of M1 bars in one go, and growing
+   // a ~46,000-element array one element at a time made that rebuild slow
+   // enough to plausibly not finish before something else interrupted it.
+   ArrayResize(BrickTime,  n + 1, 2000);
+   ArrayResize(BrickOpen,  n + 1, 2000);
+   ArrayResize(BrickHigh,  n + 1, 2000);
+   ArrayResize(BrickLow,   n + 1, 2000);
+   ArrayResize(BrickClose, n + 1, 2000);
 
    BrickTime[n]  = stamp;
    BrickOpen[n]  = o;
