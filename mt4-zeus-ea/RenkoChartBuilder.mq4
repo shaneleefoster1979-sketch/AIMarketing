@@ -113,7 +113,7 @@ string RENKO_READY_FLAG = "renko_ready.txt";
 // check it in the chart comment/Experts log after any update -- replacing
 // the .mq4 source does NOT recompile the running .ex4; this is the only
 // sure way to confirm MT4 is actually running the version you think it is.
-#define BUILD_TAG "v3-2xreversal"
+#define BUILD_TAG "v4-writeguard-datefloor"
 
 // MT4's "File > Open Offline" dialog only lists symbols it already knows
 // about from its own symbol database -- a brand-new, made-up symbol name
