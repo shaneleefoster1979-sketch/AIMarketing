@@ -76,6 +76,17 @@ input int    BrickSizePoints     = 200;   // 20 pips on a 3-digit USDJPY broker 
 input string TargetSymbolName    = "";    // blank = reuse THIS chart's own symbol (e.g. USDJPY) -- see note below on why
 input int    TargetPeriodMinutes = 200;   // the offline chart's "period" tag -- MUST be a non-standard value (not 1,2,3,4,5,6,10,12,15,20,30,60,120,180,240,360,480,720,1440,10080,43200) or it will collide with and overwrite a REAL timeframe's history for this symbol
 input int    MaxM1HistoryBars    = 0;     // 0 = use every M1 bar this chart has loaded
+input string MinHistoryDate      = "2000.01.01"; // M1 bars before this date are SKIPPED entirely during a rebuild. This
+                                                   // project has already found a garbage "seed-fill" region at the very
+                                                   // start of this symbol's real history (nonsensical prices, e.g. ~357
+                                                   // yen dated 1971, when USDJPY has never traded anywhere near that) --
+                                                   // confirmed to crash/stall a from-scratch rebuild: a single bad M1 bar
+                                                   // jumping ~237 points from that region forces over a thousand bricks
+                                                   // to be emitted from ONE bar alone, and with millions of M1 bars now
+                                                   // loaded, that pathological burst can balloon the brick array and the
+                                                   // time needed to write it out far past what a 1-second timer cycle can
+                                                   // reliably finish, repeatedly choking at the same point. 2000.01.01 is
+                                                   // safely after the known-good real history starts (~1999.03.08).
 input int    LiveRefreshSeconds  = 1;     // how often the still-forming brick's live price is pushed to the chart
 input bool   SignalRenkoReady    = true;  // write ZeusAI.mq4's "renko_ready.txt" unlock flag after every full rebuild -- replaces the old manual "Renko Reset script" step
 input bool   VerboseLog          = true;
@@ -126,6 +137,7 @@ int      g_emittedThisBar    = 0;   // bricks already stamped for the M1 bar cur
 
 datetime g_lastProcessedTime = 0;   // open time of the newest M1 bar already folded into the bricks
 string   g_targetSymbol      = "";
+datetime g_minHistoryDate    = 0;   // parsed from MinHistoryDate at OnInit() -- see that input's comment
 string   g_histFileName      = "";
 double   g_livePrice         = 0;   // latest tick price, updated every tick -- drives the still-forming brick shown live
 
@@ -151,6 +163,12 @@ int OnInit()
    }
 
    g_brickSize     = BrickSizePoints * Point;
+   g_minHistoryDate = StrToTime(MinHistoryDate);
+   if(g_minHistoryDate <= 0)
+   {
+      Alert("RenkoChartBuilder: MinHistoryDate '", MinHistoryDate, "' did not parse -- refusing to run with an unbounded rebuild floor.");
+      return(INIT_FAILED);
+   }
    g_targetSymbol  = (TargetSymbolName == "") ? Symbol() : TargetSymbolName;
    g_histFileName  = g_targetSymbol + IntegerToString(TargetPeriodMinutes) + ".hst";
 
@@ -311,8 +329,15 @@ void RebuildFromScratch()
    if(MaxM1HistoryBars > 0 && MaxM1HistoryBars < startShift)
       startShift = MaxM1HistoryBars;
 
+   int skippedAsGarbage = 0;
    for(int i = startShift; i >= 1; i--)
+   {
+      if(Time[i] < g_minHistoryDate) { skippedAsGarbage++; continue; }
       ProcessM1Bar(Time[i], Open[i], High[i], Low[i], Close[i]);
+   }
+   if(VerboseLog && skippedAsGarbage > 0)
+      Print("RenkoChartBuilder: skipped ", skippedAsGarbage, " M1 bars before ", MinHistoryDate,
+            " (known garbage seed-fill region, not real price history).");
 
    g_lastProcessedTime = Time[1];
 
