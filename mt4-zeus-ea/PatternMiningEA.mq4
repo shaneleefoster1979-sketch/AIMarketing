@@ -97,8 +97,25 @@ input double RiskPercent      = 1.0;
 input double MaxLotsPerTrade  = 50.0;
 input int    MagicNumber      = 200201;
 input int    Slippage         = 3;
+input int    RenkoResetTimeoutSeconds = 60; // Auto-unlock entries if RenkoChartBuilder's renko_ready.txt hasn't appeared within this many REAL seconds of attach/restart.
 
 datetime lastBarTime = 0;
+
+// --- Renko-rebuild safety gate, ported from ZeusAI.mq4's GATE 3 ---
+// RenkoChartBuilder.mq4 rebuilds the ENTIRE brick history from scratch
+// from M1 data on every attach/restart, and the user directly observed
+// a visibly corrupted/malformed brick sequence right after one such
+// restart (most likely from the rebuild running before the M1 chart's
+// own history had fully re-synced with the broker). This file had NO
+// protection against trading on that transient bad data at all -- it
+// started matching rules and sending real orders immediately on
+// OnInit(). RenkoChartBuilder already writes a "renko_ready.txt" flag
+// to the Common Files folder after every full rebuild specifically so
+// an EA can wait for a confirmed-fresh chart before trading again;
+// ZeusAI.mq4 already uses it (its GATE 3), this file never did.
+string   UNLOCK_FLAG           = "renko_ready.txt";
+bool     ManualUnlocked        = false;
+datetime NoTradesGateStartTime = 0;
 
 // --- the 35 validated rules, exactly as discovered on the corrected,
 // fully-verified dataset (see REVISION NOTE above) -- state is the
@@ -242,15 +259,54 @@ string BrickShape()
 int OnInit()
 {
    lastBarTime = 0;
+
+   // Delete any stale flag from a PRIOR rebuild before waiting for a
+   // fresh one -- otherwise an old leftover renko_ready.txt would
+   // unlock entries instantly without ever confirming THIS restart's
+   // rebuild actually finished.
+   if(FileIsExist(UNLOCK_FLAG, FILE_COMMON))
+      FileDelete(UNLOCK_FLAG, FILE_COMMON);
+   ManualUnlocked = false;
+   NoTradesGateStartTime = TimeCurrent();
+
    Print("=== PatternMiningEA init | ", N_RULES, " data-mined rules loaded | BrickSizePoints=", BrickSizePoints,
          " CCI_Period=", CCI_Period, " RC_Period=", RC_Period, " (hardcoded, see header comment) RiskPercent=",
          RiskPercent, "% ===");
+   Print("EA: Waiting for RenkoChartBuilder's renko_ready.txt (confirms a fresh, complete rebuild) before entries unlock. ",
+         "Auto-releasing after ", RenkoResetTimeoutSeconds, "s if it doesn't appear.");
    return(INIT_SUCCEEDED);
 }
 
 void OnTick()
 {
    if(!IsTradeAllowed()) return;
+
+   // Renko-rebuild safety gate -- blocks NEW entries only (existing
+   // trades' own broker-side SL/TP still manage themselves
+   // independently) until the current chart rebuild is confirmed
+   // fresh, or the timeout elapses. Auto-bypasses in Strategy Tester
+   // (IsTesting()), where RenkoChartBuilder never runs and no flag
+   // will ever appear.
+   if(!ManualUnlocked)
+   {
+      if(IsTesting())
+         ManualUnlocked = true;
+      else if(FileIsExist(UNLOCK_FLAG, FILE_COMMON))
+      {
+         ManualUnlocked = true;
+         FileDelete(UNLOCK_FLAG, FILE_COMMON);
+         Print("EA: Renko rebuild confirmed fresh. Entries unlocked.");
+      }
+      else if(RenkoResetTimeoutSeconds > 0 && NoTradesGateStartTime > 0 &&
+              (TimeCurrent() - NoTradesGateStartTime) >= RenkoResetTimeoutSeconds)
+      {
+         ManualUnlocked = true;
+         Print("EA: renko_ready.txt not seen within ", RenkoResetTimeoutSeconds, "s of attach -- auto-releasing entries.");
+      }
+      else
+         return;
+   }
+
    if(!IsNewBar()) return;
    if(CurrentDirection() != 0) return; // one trade at a time, matches how the patterns were validated
 
